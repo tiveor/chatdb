@@ -1,25 +1,129 @@
 # ChatDB
 
-Talk to your database in natural language. Ask questions, get SQL, tables, and charts back — like chatting with a data analyst.
+**Let Claude, Cursor or any AI agent explore your SQL database, safely.** ChatDB is a read-only MCP server, CLI and TypeScript SDK for PostgreSQL, MySQL and SQLite.
 
-Available as a **web app** (this repo) and as an **npm package** ([`@tiveor/chatdb`](https://www.npmjs.com/package/@tiveor/chatdb)) to embed in your own projects.
-
-![TypeScript](https://img.shields.io/badge/TypeScript-007ACC?logo=typescript&logoColor=white)
-![React](https://img.shields.io/badge/React-61DAFB?logo=react&logoColor=black)
-![Hono](https://img.shields.io/badge/Hono-E36002?logo=hono&logoColor=white)
-![PostgreSQL](https://img.shields.io/badge/PostgreSQL-4169E1?logo=postgresql&logoColor=white)
-![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-06B6D4?logo=tailwindcss&logoColor=white)
 [![npm](https://img.shields.io/npm/v/@tiveor/chatdb)](https://www.npmjs.com/package/@tiveor/chatdb)
+[![CI](https://github.com/tiveor/chatdb/actions/workflows/ci.yml/badge.svg)](https://github.com/tiveor/chatdb/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ![ChatDB Demo](demo.gif)
 
+## Try it in 10 seconds
+
+No database or API key needed. This runs against a built-in demo coffee store:
+
+```bash
+claude mcp add chatdb -- npx -y @tiveor/chatdb mcp --demo
+```
+
+Then ask Claude: *"Why did revenue drop in March 2026?"*
+
+The demo is Brewline Coffee Co., a synthetic store with categories, products, customers, orders, order items, reviews, refunds and web events. It has a few stories hidden in the data. Other questions to try: *"What happened after the Cold Brew Kit launch?"* or *"Which acquisition channel retains customers worst?"*
+
+## Connect your database
+
+Pass any connection string. **Use a read-only database user** (see [Security](#security-model)).
+
+```bash
+claude mcp add chatdb -e DATABASE_URL="postgresql://readonly:pass@host:5432/app" -- npx -y @tiveor/chatdb mcp
+```
+
+<details>
+<summary><b>Claude Desktop</b>: <code>claude_desktop_config.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "chatdb": {
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "postgresql://readonly:pass@host:5432/app"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>Cursor</b>: <code>.cursor/mcp.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "chatdb": {
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "./data/app.sqlite"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>VS Code</b>: <code>.vscode/mcp.json</code></summary>
+
+```json
+{
+  "servers": {
+    "chatdb": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "mysql://readonly:pass@localhost:3306/shop"]
+    }
+  }
+}
+```
+</details>
+
+Options: `-d, --db <url>` (also `--database <url>`), `--demo`, `-s, --schema <name>`, `--max-rows <n>` (default 500), `--timeout <ms>` (default 10000). Without `--db`, `CHATDB_DATABASE_URL` or `DATABASE_URL` is used. Run `npx -y @tiveor/chatdb mcp --help` for the full list.
+
+Connection strings: `postgresql://` or `postgres://`, `mysql://` (MySQL and MariaDB), or a SQLite file path (`./app.sqlite`, `.db`, `.sqlite3`, `sqlite://`).
+
+### What the agent gets
+
+| Tool | What it does |
+|---|---|
+| `list_schemas` | Schemas (Postgres), databases (MySQL) or `main` (SQLite) |
+| `list_tables` | Tables with approximate row counts |
+| `describe_table` | Columns, types, primary and foreign keys, 3 sample rows |
+| `run_sql` | One read-only `SELECT`/`WITH`, returned as a compact table |
+
+There is also a `chatdb://schema/{schema}` resource and an `explore-database` prompt that maps the database and suggests the questions worth asking.
+
+No LLM key is needed: your agent writes the SQL, and ChatDB makes sure it can only read.
+
+## Security model
+
+ChatDB assumes the SQL it receives might be hostile and applies two independent layers.
+
+**1. The guard.** Before anything reaches the database, the statement is lexed and rejected unless it is a single `SELECT` or `WITH`.
+
+- Comments (including nested PostgreSQL comments and MySQL `#` and `/*! */` comments), strings (including PostgreSQL `E''` strings and dollar quotes) and identifiers are lexed under every relevant dialect reading. If any reading looks unsafe, the query is rejected.
+- Locking clauses (`FOR UPDATE`), `SELECT ... INTO` and side-effect functions (`pg_terminate_backend`, `pg_sleep`, `lo_import`, `dblink`, `SLEEP`, `LOAD_FILE`, and others) are blocked.
+- The SQL is checked again after the row `LIMIT` is applied.
+
+**2. The database itself.** Each adapter enforces read-only execution on its own, whatever the guard let through.
+
+- **PostgreSQL** uses the extended query protocol, so a string containing several statements is refused. Queries run inside `BEGIN READ ONLY` with `statement_timeout` and are always rolled back.
+- **MySQL and MariaDB** use `SET SESSION TRANSACTION READ ONLY` plus a read-only transaction, which also blocks DDL. The timeout is `max_execution_time`, or `max_statement_time` on MariaDB.
+- **SQLite** files are opened read-only. Statements that return no rows (`VACUUM INTO`, `ATTACH`, `PRAGMA` assignments) are refused.
+
+Results are capped by rows and bytes, so one wide table can't flood the model's context.
+
+**Known limits:** a read-only transaction can't stop every server-side function, and SQLite has no statement timeout. ChatDB is not an access-control layer. **Connect with a least-privilege, read-only database role**; ChatDB is the second line of defense, not the first. Found a bypass? See [SECURITY.md](SECURITY.md).
+
+## Requirements
+
+Node.js 22.16+. Drivers for PostgreSQL and MySQL are included. SQLite uses Node's built-in `node:sqlite`, or `better-sqlite3` if you have it installed.
+
+---
+
 ## Use as npm Package
 
-Add ChatDB to your existing project. Install from npm, set two env vars, and you're chatting with your database:
+Add ChatDB to your existing project when you want natural-language questions answered by an LLM. Install from npm, set two env vars, and you're chatting with your database:
 
 ```bash
 # In your project
-npm install @tiveor/chatdb pg    # or mysql2, or better-sqlite3
+npm install @tiveor/chatdb
 ```
 
 ```env
@@ -57,6 +161,7 @@ Works with **PostgreSQL**, **MySQL**, and **SQLite**. Supports **OpenAI**, **Ant
 Also available as a CLI:
 
 ```bash
+npx @tiveor/chatdb --demo -k sk-...
 npx @tiveor/chatdb -d postgresql://localhost/mydb -k sk-...
 chatdb> how many users signed up this week?
 ```
@@ -108,9 +213,9 @@ You: "How many orders were placed last month?"
 |-------|------|
 | Frontend | React 19, Vite 7, Tailwind CSS 4, Recharts |
 | Backend | Hono (Node adapter), powered by [`@tiveor/chatdb`](https://www.npmjs.com/package/@tiveor/chatdb) |
-| Database | PostgreSQL, MySQL, SQLite (via `pg`, `mysql2`, `better-sqlite3`) |
+| Database | PostgreSQL, MySQL, SQLite (via `pg`, `mysql2`, and `node:sqlite` or `better-sqlite3`) |
 | AI | OpenAI, Anthropic, or any OpenAI-compatible API (Ollama, LM Studio, vLLM) |
-| npm Package | [`@tiveor/chatdb`](https://www.npmjs.com/package/@tiveor/chatdb) — zero deps, dual ESM+CJS |
+| npm Package | [`@tiveor/chatdb`](https://www.npmjs.com/package/@tiveor/chatdb) — PostgreSQL and MySQL drivers included, ESM + CJS |
 | Monorepo | pnpm workspaces |
 
 ## Project Structure
@@ -156,16 +261,18 @@ chatdb/
 │           ├── llm/             # OpenAI, Anthropic, OpenAI-compatible providers
 │           ├── db/              # PostgreSQL, MySQL, SQLite adapters
 │           ├── prompt/          # Dialect-aware SQL prompt builder
-│           ├── guard/           # SQL validation + LIMIT enforcement
+│           ├── guard/           # SQL lexer, validation + LIMIT enforcement
+│           ├── mcp/             # Read-only MCP server (chatdb mcp)
+│           ├── demo/            # Seeded demo store (Brewline Coffee Co.)
 │           ├── cli/             # Interactive REPL + single query mode
-│           └── __tests__/       # 256 tests, 98.56% coverage
+│           └── __tests__/       # Unit and integration tests
 ```
 
 ## Quick Start
 
 ### Prerequisites
 
-- **Node.js** >= 18
+- **Node.js** >= 22.16
 - **pnpm** >= 8 (`npm install -g pnpm`)
 - **PostgreSQL database** — Supabase, Neon, local, any Postgres
 - **Local LLM server** with OpenAI-compatible API — see [LLM Setup](#llm-setup)
@@ -308,14 +415,15 @@ Clears the schema cache (5 min TTL by default).
 
 Health check endpoint.
 
-## Security
+## Web App Security
 
-ChatDB is designed for **read-only access** to your database:
+The full model for the SDK and MCP server is in [Security model](#security-model). For the web app:
 
 - **SQL Guard** validates every query before execution:
   - Only `SELECT` and `WITH` (CTEs) are allowed
   - Blocks: `INSERT`, `UPDATE`, `DELETE`, `DROP`, `ALTER`, `TRUNCATE`, `CREATE`, `GRANT`, `REVOKE`, `EXEC`, `COPY`
   - Blocks multiple statements (`;`)
+- Queries run in database-enforced read-only transactions
 - **LIMIT 1000** is enforced on every query (added if missing)
 - **10 second timeout** per query
 - **Connection pooling** with max 5 connections
@@ -373,13 +481,7 @@ Charts only render when the AI returns a `chartType` other than `table` and the 
 
 ## Contributing
 
-Contributions are welcome! Please open an issue first to discuss what you'd like to change.
-
-1. Fork the repo
-2. Create your branch (`git checkout -b feature/my-feature`)
-3. Commit your changes
-4. Push to the branch (`git push origin feature/my-feature`)
-5. Open a Pull Request
+See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License
 
