@@ -41,7 +41,8 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
-    "prepublishOnly": "pnpm run build"
+    "prepublishOnly": "pnpm run build",
+    "smoke": "node scripts/smoke-mcp.mjs node dist/cli/index.js mcp --demo"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
