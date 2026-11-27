@@ -25,6 +25,7 @@ describe("PostgresAdapter", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockClient.query.mockReset();
     mockPool.connect.mockResolvedValue(mockClient);
     adapter = new PostgresAdapter("postgresql://localhost/test", 5, 10_000);
   });
@@ -36,70 +37,66 @@ describe("PostgresAdapter", () => {
 
   // === execute ===
 
-  it("execute sets search_path and runs query", async () => {
-    mockClient.query
-      .mockResolvedValueOnce(undefined) // SET search_path
-      .mockResolvedValueOnce({
-        fields: [{ name: "id" }, { name: "name" }],
-        rows: [{ id: 1, name: "Alice" }],
-        rowCount: 1,
-      });
+  const CONTROL = /^(BEGIN|SET LOCAL|ROLLBACK|COMMIT)/;
+  function respondWith(result: unknown) {
+    mockClient.query.mockImplementation(async (sql: string) => (CONTROL.test(sql) ? undefined : result));
+  }
+  const issued = () => mockClient.query.mock.calls.map((c) => c[0]);
+
+  it("execute runs the query inside a read-only transaction", async () => {
+    respondWith({ fields: [{ name: "id" }, { name: "name" }], rows: [{ id: 1, name: "Alice" }], rowCount: 1 });
 
     const result = await adapter.execute("SELECT * FROM users", "public");
-    expect(mockClient.query).toHaveBeenCalledWith('SET search_path TO "public", public');
+    expect(issued()).toEqual([
+      "BEGIN READ ONLY",
+      "SET LOCAL statement_timeout = 10000",
+      'SET LOCAL search_path TO "public", public',
+      "SELECT * FROM users",
+      "ROLLBACK",
+    ]);
     expect(result.columns).toEqual(["id", "name"]);
     expect(result.rows).toEqual([{ id: 1, name: "Alice" }]);
     expect(result.rowCount).toBe(1);
   });
 
-  it("execute releases client on success", async () => {
-    mockClient.query
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ fields: [], rows: [], rowCount: 0 });
-
-    await adapter.execute("SELECT 1");
-    expect(mockClient.release).toHaveBeenCalled();
+  it("execute honors a timeout override", async () => {
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1", "public", { timeoutMs: 250 });
+    expect(issued()).toContain("SET LOCAL statement_timeout = 250");
   });
 
-  it("execute releases client on error", async () => {
-    mockClient.query.mockRejectedValueOnce(new Error("timeout"));
-
-    await expect(adapter.execute("SELECT 1")).rejects.toThrow(DatabaseError);
-    expect(mockClient.release).toHaveBeenCalled();
+  it("execute commits a writable transaction when readOnly is false", async () => {
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1", "public", { readOnly: false });
+    expect(issued()[0]).toBe("BEGIN");
+    expect(issued().at(-1)).toBe("COMMIT");
   });
 
-  it("execute wraps errors in DatabaseError", async () => {
-    mockClient.query
-      .mockRejectedValueOnce(new Error("connection refused"))
-      .mockRejectedValueOnce(new Error("connection refused"));
+  it("execute rolls back, releases and wraps errors", async () => {
+    mockClient.query.mockImplementation(async (sql: string) => {
+      if (CONTROL.test(sql)) return undefined;
+      throw new Error("cannot execute INSERT in a read-only transaction");
+    });
 
-    await expect(adapter.execute("SELECT 1")).rejects.toThrow(DatabaseError);
-    await expect(adapter.execute("SELECT 1")).rejects.toThrow("connection refused");
+    await expect(adapter.execute("INSERT INTO t VALUES (1)")).rejects.toThrow(DatabaseError);
+    expect(issued().at(-1)).toBe("ROLLBACK");
+    expect(mockClient.release).toHaveBeenCalled();
   });
 
   it("execute sanitizes schema name", async () => {
-    mockClient.query
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ fields: [], rows: [], rowCount: 0 });
-
+    respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1", "my; DROP TABLE--schema");
-    expect(mockClient.query).toHaveBeenCalledWith('SET search_path TO "myDROPTABLE--schema", public');
+    expect(issued()).toContain('SET LOCAL search_path TO "myDROPTABLE--schema", public');
   });
 
   it("execute defaults schema to public", async () => {
-    mockClient.query
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ fields: [], rows: [], rowCount: 0 });
-
+    respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1");
-    expect(mockClient.query).toHaveBeenCalledWith('SET search_path TO "public", public');
+    expect(issued()).toContain('SET LOCAL search_path TO "public", public');
   });
 
   it("execute handles null rowCount", async () => {
-    mockClient.query
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ fields: [], rows: [], rowCount: null });
-
+    respondWith({ fields: [], rows: [], rowCount: null });
     const result = await adapter.execute("SELECT 1");
     expect(result.rowCount).toBe(0);
   });
@@ -178,9 +175,7 @@ describe("PostgresAdapter", () => {
 
   it("close ends the pool", async () => {
     // Trigger pool creation by executing a query
-    mockClient.query
-      .mockResolvedValueOnce(undefined)
-      .mockResolvedValueOnce({ fields: [], rows: [], rowCount: 0 });
+    respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1");
 
     await adapter.close();

@@ -1,7 +1,7 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
 import { BaseDatabaseAdapter } from "./base.js";
-import type { QueryResultRaw, TableColumnInfo } from "./types.js";
+import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class PostgresAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "postgresql";
@@ -37,23 +37,33 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
     return this.pool;
   }
 
-  async execute(sql: string, schema = "public"): Promise<QueryResultRaw> {
+  async execute(sql: string, schema = "public", options: ExecuteOptions = {}): Promise<QueryResultRaw> {
+    const { readOnly = true, timeoutMs = this.timeout } = options;
     const pool = await this.getPool();
     const client = await pool.connect();
+    const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
     try {
-      const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
-      await client.query(`SET search_path TO "${safeName}", public`);
+      await client.query(readOnly ? "BEGIN READ ONLY" : "BEGIN");
+      await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);
+      await client.query(`SET LOCAL search_path TO "${safeName}", public`);
       const result = await client.query(sql);
+      await client.query(readOnly ? "ROLLBACK" : "COMMIT");
       return {
         columns: result.fields.map((f: any) => f.name),
         rows: result.rows,
         rowCount: result.rowCount ?? 0,
       };
     } catch (err: any) {
+      await client.query("ROLLBACK").catch(() => {});
       throw new DatabaseError(err.message, this.dialect);
     } finally {
       client.release();
     }
+  }
+
+  // Temporary stub; implemented in a later task.
+  async describeTable(table: string, schemaName = "public"): Promise<TableDescription> {
+    throw new DatabaseError(`describeTable not implemented (${schemaName}.${table})`, this.dialect);
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {

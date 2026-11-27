@@ -1,7 +1,7 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
 import { BaseDatabaseAdapter } from "./base.js";
-import type { QueryResultRaw, TableColumnInfo } from "./types.js";
+import type { QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class SQLiteAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "sqlite";
@@ -44,6 +44,11 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     } catch (err: any) {
       throw new DatabaseError(err.message, this.dialect);
     }
+  }
+
+  // Temporary stub; implemented in a later task.
+  async describeTable(table: string, schemaName = "main"): Promise<TableDescription> {
+    throw new DatabaseError(`describeTable not implemented (${schemaName}.${table})`, this.dialect);
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
