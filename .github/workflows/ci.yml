@@ -27,9 +27,23 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm test
       - run: pnpm build
+      # The web app server imports the SDK through its built types, so check it after the build.
+      - name: Typecheck web app server
+        run: pnpm --filter server exec tsc --noEmit
       - name: MCP smoke test (stdio, demo database)
         working-directory: packages/chatdb-sdk
         run: CHATDB_CACHE_DIR="$RUNNER_TEMP/chatdb-cache" pnpm smoke
+      # The real `npx -y @tiveor/chatdb mcp` path: the packed tarball installed the way npm
+      # installs it for users (no devDependencies, so no better-sqlite3 and node:sqlite is used).
+      - name: MCP smoke test (packed tarball via npm exec)
+        working-directory: packages/chatdb-sdk
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/npx-prefix"
+          pnpm pack --pack-destination "$RUNNER_TEMP/pack"
+          TARBALL="$(ls "$RUNNER_TEMP"/pack/*.tgz)"
+          CHATDB_CACHE_DIR="$RUNNER_TEMP/chatdb-cache-packed" \
+            node scripts/smoke-mcp.mjs npm exec --yes --cache "$RUNNER_TEMP/npm-cache" \
+              --prefix "$RUNNER_TEMP/npx-prefix" --package "$TARBALL" -- chatdb mcp --demo
 
   integration:
     name: Integration (Postgres 16, MySQL 8.4)
