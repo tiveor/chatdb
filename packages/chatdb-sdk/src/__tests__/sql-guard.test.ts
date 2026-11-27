@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { validateSQL, ensureLimit } from "../guard/sql-guard.js";
+import { validateSQL, ensureLimit, maskSql, stripComments } from "../guard/sql-guard.js";
 
 describe("validateSQL", () => {
   // === ALLOWED QUERIES ===
@@ -225,5 +225,133 @@ describe("ensureLimit", () => {
 
   it("uses default maxRows of 1000", () => {
     expect(ensureLimit("SELECT 1")).toBe("SELECT 1 LIMIT 1000");
+  });
+});
+
+describe("maskSql / stripComments", () => {
+  it("removes line and block comments", () => {
+    expect(maskSql("SELECT 1 -- DROP TABLE x\n FROM t /* DELETE */").replace(/\s+/g, " ").trim())
+      .toBe("SELECT 1 FROM t");
+  });
+
+  it("blanks single-quoted strings including doubled quotes", () => {
+    expect(maskSql("SELECT 'it''s; DELETE' AS x")).toBe("SELECT '' AS x");
+  });
+
+  it("keeps double-quoted identifier contents so function names stay visible", () => {
+    expect(maskSql('SELECT "pg_sleep"(1)')).toContain("pg_sleep");
+  });
+
+  it("blanks postgres dollar-quoted strings", () => {
+    expect(maskSql("SELECT $$; DROP TABLE x$$, $tag$ DELETE $tag$")).toBe("SELECT '', ''");
+  });
+
+  it("does not treat $1 parameters as dollar quotes", () => {
+    expect(maskSql("SELECT $1, $2")).toBe("SELECT $1, $2");
+  });
+
+  it("applies backslash escapes only for mysql", () => {
+    // In MySQL the string is: a\' , sleep(5) -- ; the closing quote is the last one.
+    expect(maskSql("SELECT 'a\\' , sleep(5) -- '", "mysql")).toBe("SELECT ''");
+    // In Postgres the backslash is literal, so sleep(5) is outside the string.
+    expect(maskSql("SELECT 'a\\' , sleep(5) -- '", "postgresql")).toContain("sleep(5)");
+  });
+
+  it("exposes MySQL executable comment contents when masking", () => {
+    expect(maskSql("SELECT 1 /*! , sleep(5) */", "mysql")).toContain("sleep(5)");
+  });
+
+  it("stripComments keeps strings and optimizer hints intact", () => {
+    expect(stripComments("SELECT /*+ INDEX(t) */ 'a -- b' FROM t -- tail")).toBe("SELECT /*+ INDEX(t) */ 'a -- b' FROM t  ");
+  });
+});
+
+describe("validateSQL hardening", () => {
+  const blocked: Array<[string, string]> = [
+    ["SELECT * FROM t FOR UPDATE", "FOR UPDATE"],
+    ["SELECT * FROM t FOR NO KEY UPDATE", "FOR UPDATE"],
+    ["SELECT * FROM t FOR SHARE", "FOR SHARE"],
+    ["SELECT * FROM t LOCK IN SHARE MODE", "LOCK IN SHARE MODE"],
+    ["SELECT * INTO new_table FROM t", "INTO"],
+    ["SELECT * FROM t INTO OUTFILE '/tmp/x'", "INTO"],
+    ["WITH x AS (SELECT 1) MERGE t USING x ON true WHEN MATCHED THEN DO NOTHING", "MERGE"],
+    ["SELECT pg_terminate_backend(123)", "pg_terminate_backend"],
+    ["SELECT pg_sleep(100)", "pg_sleep"],
+    ["SELECT pg_sleep_for('1 day')", "pg_sleep_for"],
+    ['SELECT "pg_sleep"(100)', "pg_sleep"],
+    ["SELECT pg_catalog.pg_read_file('/etc/passwd')", "pg_read_file"],
+    ["SELECT lo_import('/etc/passwd')", "lo_import"],
+    ["SELECT dblink_exec('x', 'DROP TABLE t')", "dblink_exec"],
+    ["SELECT set_config('statement_timeout', '0', false)", "set_config"],
+    ["SELECT nextval('seq')", "nextval"],
+    ["SELECT SLEEP(10)", "SLEEP"],
+    ["SELECT BENCHMARK(1000000000, MD5('x'))", "BENCHMARK"],
+    ["SELECT LOAD_FILE('/etc/passwd')", "LOAD_FILE"],
+    ["SELECT load_extension('evil')", "load_extension"],
+  ];
+
+  it.each(blocked)("blocks %s", (sql, fragment) => {
+    const result = validateSQL(sql);
+    expect(result.valid).toBe(false);
+    expect(result.error?.toLowerCase()).toContain(fragment.toLowerCase());
+  });
+
+  it("blocks hidden statements after a comment-wrapped semicolon trick", () => {
+    expect(validateSQL("SELECT 1 /* ; */ ; DELETE FROM t").valid).toBe(false);
+  });
+
+  it("blocks mysql executable comments that hide a function", () => {
+    expect(validateSQL("SELECT 1 /*! , SLEEP(10) */", { dialect: "mysql" }).valid).toBe(false);
+  });
+
+  it("allows a leading comment before SELECT", () => {
+    expect(validateSQL("-- top customers\nSELECT * FROM customers")).toEqual({ valid: true });
+  });
+
+  it("allows REPLACE() as a string function", () => {
+    expect(validateSQL("SELECT REPLACE(name, 'a', 'b') FROM t")).toEqual({ valid: true });
+  });
+
+  it("allows window functions and CTEs", () => {
+    expect(validateSQL(
+      "WITH r AS (SELECT customer_id, SUM(total) AS s FROM orders GROUP BY 1) SELECT customer_id, RANK() OVER (ORDER BY s DESC) FROM r",
+    )).toEqual({ valid: true });
+  });
+
+  it("allows blocked words inside dollar-quoted strings", () => {
+    expect(validateSQL("SELECT $$DELETE everything$$ AS note")).toEqual({ valid: true });
+  });
+});
+
+describe("ensureLimit hardening", () => {
+  it("appends LIMIT after a trailing comment instead of inside it", () => {
+    expect(ensureLimit("SELECT * FROM t -- note", 10)).toBe("SELECT * FROM t LIMIT 10");
+  });
+
+  it("does not treat a LIMIT inside a subquery as the outer limit", () => {
+    expect(ensureLimit("SELECT * FROM (SELECT * FROM t LIMIT 5) s", 10))
+      .toBe("SELECT * FROM (SELECT * FROM t LIMIT 5) s LIMIT 10");
+  });
+
+  it("does not treat LIMIT inside a string as a limit", () => {
+    expect(ensureLimit("SELECT * FROM t WHERE note = 'LIMIT 5'", 10))
+      .toBe("SELECT * FROM t WHERE note = 'LIMIT 5' LIMIT 10");
+  });
+
+  it("lowers a LIMIT larger than maxRows", () => {
+    expect(ensureLimit("SELECT * FROM t LIMIT 100000", 500)).toBe("SELECT * FROM t LIMIT 500");
+  });
+
+  it("lowers LIMIT n OFFSET m and keeps the offset", () => {
+    expect(ensureLimit("SELECT * FROM t LIMIT 9999 OFFSET 20", 50)).toBe("SELECT * FROM t LIMIT 50 OFFSET 20");
+  });
+
+  it("lowers mysql LIMIT offset, count", () => {
+    expect(ensureLimit("SELECT * FROM t LIMIT 20, 9999", 50, "mysql")).toBe("SELECT * FROM t LIMIT 20, 50");
+  });
+
+  it("applies the trailing LIMIT to a whole UNION", () => {
+    expect(ensureLimit("SELECT a FROM x UNION SELECT a FROM y ORDER BY a", 10))
+      .toBe("SELECT a FROM x UNION SELECT a FROM y ORDER BY a LIMIT 10");
   });
 });
