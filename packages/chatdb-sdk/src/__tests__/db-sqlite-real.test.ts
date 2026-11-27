@@ -89,4 +89,29 @@ describe.each<SqliteDriverName>(["better-sqlite3", "node:sqlite"])("SQLiteAdapte
     expect(existsSync(join(dir, "attached.db"))).toBe(false);
     await adapter.close();
   });
+
+  it("describes a table with primary and foreign keys", async () => {
+    const adapter = new SQLiteAdapter(file, driver);
+    const d = await adapter.describeTable("orders");
+    expect(d.table).toBe("orders");
+    expect(d.primaryKey).toEqual(["id"]);
+    expect(d.columns.map((c) => c.name)).toEqual(["id", "customer_id", "total_cents"]);
+    expect(d.columns.find((c) => c.name === "customer_id")?.nullable).toBe(false);
+    expect(d.foreignKeys).toEqual([{ column: "customer_id", referencesTable: "customers", referencesColumn: "id" }]);
+    await adapter.close();
+  });
+
+  it("matches table names case-insensitively and rejects unknown tables", async () => {
+    const adapter = new SQLiteAdapter(file, driver);
+    expect((await adapter.describeTable("CUSTOMERS")).table).toBe("customers");
+    await expect(adapter.describeTable("nope")).rejects.toThrow(/not found.*customers/);
+    await adapter.close();
+  });
+
+  it("reports column defaults", async () => {
+    const adapter = new SQLiteAdapter(file, driver);
+    const d = await adapter.describeTable("customers");
+    expect(d.columns.find((c) => c.name === "region")?.default).toBe("'West'");
+    await adapter.close();
+  });
 });

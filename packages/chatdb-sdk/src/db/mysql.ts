@@ -91,9 +91,55 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     }
   }
 
-  // Temporary stub; implemented in a later task.
-  async describeTable(table: string, schemaName = this.defaultSchema): Promise<TableDescription> {
-    throw new DatabaseError(`describeTable not implemented (${schemaName}.${table})`, this.dialect);
+  async describeTable(table: string, schemaName?: string): Promise<TableDescription> {
+    const db = schemaName ?? this.defaultSchema;
+    const name = await this.resolveTableName(table, db);
+    const [columns, pk, fks] = await Promise.all([
+      this.rawQuery<{ name: string; type: string; is_nullable: string; column_default: string | null }>(
+        `SELECT COLUMN_NAME AS name, COLUMN_TYPE AS type, IS_NULLABLE AS is_nullable, COLUMN_DEFAULT AS column_default
+         FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?
+         ORDER BY ORDINAL_POSITION`,
+        [db, name],
+      ),
+      this.rawQuery<{ name: string }>(
+        `SELECT COLUMN_NAME AS name FROM information_schema.KEY_COLUMN_USAGE
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND CONSTRAINT_NAME = 'PRIMARY'
+         ORDER BY ORDINAL_POSITION`,
+        [db, name],
+      ),
+      this.rawQuery<{ column: string; ref_table: string; ref_column: string }>(
+        `SELECT COLUMN_NAME AS \`column\`, REFERENCED_TABLE_NAME AS ref_table, REFERENCED_COLUMN_NAME AS ref_column
+         FROM information_schema.KEY_COLUMN_USAGE
+         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL`,
+        [db, name],
+      ),
+    ]);
+    return {
+      table: name,
+      schema: db,
+      columns: columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        nullable: c.is_nullable === "YES",
+        default: c.column_default ?? null,
+      })),
+      primaryKey: pk.map((p) => p.name),
+      foreignKeys: fks.map((f) => ({ column: f.column, referencesTable: f.ref_table, referencesColumn: f.ref_column })),
+    };
+  }
+
+  async estimateRowCounts(schemaName?: string): Promise<Record<string, number>> {
+    const rows = await this.rawQuery<{ table_name: string; estimate: number | null }>(
+      `SELECT TABLE_NAME AS table_name, TABLE_ROWS AS estimate FROM information_schema.TABLES
+       WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'`,
+      [schemaName ?? this.defaultSchema],
+    );
+    const out: Record<string, number> = {};
+    for (const r of rows) {
+      if (r.estimate !== null && Number.isFinite(Number(r.estimate))) out[r.table_name] = Number(r.estimate);
+    }
+    return out;
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {

@@ -48,9 +48,29 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     }
   }
 
-  // Temporary stub; implemented in a later task.
-  async describeTable(table: string, schemaName = "main"): Promise<TableDescription> {
-    throw new DatabaseError(`describeTable not implemented (${schemaName}.${table})`, this.dialect);
+  async describeTable(table: string): Promise<TableDescription> {
+    const name = await this.resolveTableName(table, "main");
+    const columns = await this.rawQuery<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>(
+      `SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)`,
+      [name],
+    );
+    const fks = await this.rawQuery<{ from: string; table: string; to: string | null }>(
+      `SELECT "from", "table", "to" FROM pragma_foreign_key_list(?)`,
+      [name],
+    );
+    return {
+      table: name,
+      schema: "main",
+      columns: columns.map((c) => ({
+        name: c.name,
+        type: c.type || "TEXT",
+        // SQLite reports INTEGER PRIMARY KEY as nullable; it is a rowid alias and never NULL.
+        nullable: c.notnull === 0 && c.pk === 0,
+        default: c.dflt_value ?? null,
+      })),
+      primaryKey: columns.filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name),
+      foreignKeys: fks.map((f) => ({ column: f.from, referencesTable: f.table, referencesColumn: f.to ?? "" })),
+    };
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {

@@ -76,9 +76,67 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
     }
   }
 
-  // Temporary stub; implemented in a later task.
   async describeTable(table: string, schemaName = "public"): Promise<TableDescription> {
-    throw new DatabaseError(`describeTable not implemented (${schemaName}.${table})`, this.dialect);
+    const name = await this.resolveTableName(table, schemaName);
+    const [columns, pk, fks] = await Promise.all([
+      this.rawQuery<{ name: string; type: string; is_nullable: string; column_default: string | null }>(
+        `SELECT column_name AS name, data_type AS type, is_nullable, column_default
+         FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = $2
+         ORDER BY ordinal_position`,
+        [schemaName, name],
+      ),
+      this.rawQuery<{ name: string }>(
+        `SELECT kcu.column_name AS name
+         FROM information_schema.table_constraints tc
+         JOIN information_schema.key_column_usage kcu
+           ON tc.constraint_name = kcu.constraint_name
+          AND tc.table_schema = kcu.table_schema
+          AND tc.table_name = kcu.table_name
+         WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = $1 AND tc.table_name = $2
+         ORDER BY kcu.ordinal_position`,
+        [schemaName, name],
+      ),
+      this.rawQuery<{ column: string; ref_table: string; ref_column: string }>(
+        `SELECT a.attname AS column, cl2.relname AS ref_table, a2.attname AS ref_column
+         FROM pg_constraint con
+         JOIN pg_class cl ON cl.oid = con.conrelid
+         JOIN pg_namespace ns ON ns.oid = cl.relnamespace
+         JOIN pg_class cl2 ON cl2.oid = con.confrelid
+         CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS k(col, refcol)
+         JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.col
+         JOIN pg_attribute a2 ON a2.attrelid = con.confrelid AND a2.attnum = k.refcol
+         WHERE con.contype = 'f' AND ns.nspname = $1 AND cl.relname = $2`,
+        [schemaName, name],
+      ),
+    ]);
+    return {
+      table: name,
+      schema: schemaName,
+      columns: columns.map((c) => ({
+        name: c.name,
+        type: c.type,
+        nullable: c.is_nullable === "YES",
+        default: c.column_default ?? null,
+      })),
+      primaryKey: pk.map((p) => p.name),
+      foreignKeys: fks.map((f) => ({ column: f.column, referencesTable: f.ref_table, referencesColumn: f.ref_column })),
+    };
+  }
+
+  async estimateRowCounts(schemaName = "public"): Promise<Record<string, number>> {
+    const rows = await this.rawQuery<{ table_name: string; estimate: string | number }>(
+      `SELECT c.relname AS table_name, c.reltuples::bigint AS estimate
+       FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE n.nspname = $1 AND c.relkind IN ('r', 'p')`,
+      [schemaName],
+    );
+    const out: Record<string, number> = {};
+    for (const r of rows) {
+      const n = Number(r.estimate);
+      if (Number.isFinite(n) && n >= 0) out[r.table_name] = n;
+    }
+    return out;
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
