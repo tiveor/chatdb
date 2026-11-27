@@ -4,7 +4,7 @@ import { quoteIdent } from "../db/base.js";
 import type { DatabaseAdapter } from "../db/types.js";
 import { prepareReadOnlySql } from "../guard/sql-guard.js";
 import { VERSION } from "../version.js";
-import { formatRows } from "./format.js";
+import { clipText, formatRows } from "./format.js";
 
 export interface ChatDBMcpServerOptions {
   adapter: DatabaseAdapter;
@@ -20,8 +20,16 @@ export interface ChatDBMcpServerOptions {
 
 type ToolResult = { content: Array<{ type: "text"; text: string }>; isError?: boolean };
 
+/** Error messages can echo the query or a value from it (a 3 MB literal in a cast error). */
+const MAX_ERROR_BYTES = 2048;
+/** One describe_table column line; a column default can be an arbitrarily long expression. */
+const MAX_COLUMN_LINE_CHARS = 500;
+
 const ok = (text: string): ToolResult => ({ content: [{ type: "text", text }] });
-const fail = (text: string): ToolResult => ({ content: [{ type: "text", text }], isError: true });
+const fail = (text: string): ToolResult => ({
+  content: [{ type: "text", text: clipText(text, MAX_ERROR_BYTES, "…(error message truncated)") }],
+  isError: true,
+});
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const READ_ONLY = { readOnlyHint: true, openWorldHint: false } as const;
 
@@ -40,6 +48,7 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
   const maxRows = options.maxRows ?? 500;
   const timeoutMs = options.timeoutMs ?? 10_000;
   const maxBytes = options.maxResponseBytes ?? 40_000;
+  const capped = (text: string) => clipText(text, maxBytes, "\n…(truncated: response exceeded its byte budget)");
 
   const server = new McpServer(
     { name: "chatdb", version: VERSION },
@@ -64,7 +73,7 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
       try {
         const schemas = await adapter.listSchemas();
         if (schemas.length === 0) return ok("(no schemas)");
-        return ok(schemas.map((s) => `- ${s}${s === defaultSchema ? " (default)" : ""}`).join("\n"));
+        return ok(capped(schemas.map((s) => `- ${s}${s === defaultSchema ? " (default)" : ""}`).join("\n")));
       } catch (err) {
         return fail(`Could not list schemas: ${message(err)}`);
       }
@@ -90,7 +99,7 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
         const lines = tables.map((t) =>
           estimates[t] !== undefined ? `- ${t} (~${estimates[t].toLocaleString("en-US")} rows)` : `- ${t}`,
         );
-        return ok(`Tables in ${target}:\n${lines.join("\n")}`);
+        return ok(capped(`Tables in ${target}:\n${lines.join("\n")}`));
       } catch (err) {
         return fail(`Could not list tables: ${message(err)}`);
       }
@@ -113,33 +122,48 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
       try {
         const d = await adapter.describeTable(table, target);
         const fkByColumn = new Map(d.foreignKeys.map((fk) => [fk.column, fk]));
-        const columnLines = d.columns.map((c) => {
+        const columnLines: string[] = [];
+        // The column list gets half the budget; the sample rows get a quarter.
+        let columnBytes = 0;
+        for (const c of d.columns) {
           const parts = [`- ${c.name} ${c.type}`];
           if (!c.nullable) parts.push("NOT NULL");
           if (c.default !== null) parts.push(`DEFAULT ${c.default}`);
           if (d.primaryKey.includes(c.name)) parts.push("[PK]");
           const fk = fkByColumn.get(c.name);
           if (fk) parts.push(`→ ${fk.referencesTable}.${fk.referencesColumn}`);
-          return parts.join(" ");
-        });
-        const sample = await adapter.execute(
-          `SELECT * FROM ${quoteIdent(adapter.dialect, d.table)} LIMIT 3`,
-          target,
-          { readOnly: true, timeoutMs },
-        );
-        const sampleText = formatRows(sample.columns, sample.rows, { maxBytes: Math.floor(maxBytes / 2) }).text;
+          let line = parts.join(" ").replace(/\r\n|\r|\n/g, " ");
+          if (line.length > MAX_COLUMN_LINE_CHARS) line = `${line.slice(0, MAX_COLUMN_LINE_CHARS)}…`;
+          const cost = Buffer.byteLength(line) + 1;
+          if (columnBytes + cost > maxBytes / 2) {
+            columnLines.push(`(${d.columns.length - columnLines.length} more column(s) not shown)`);
+            break;
+          }
+          columnLines.push(line);
+          columnBytes += cost;
+        }
+        // Qualify the table: search_path (Postgres) and USE (MySQL) fall back to other schemas or
+        // fail on unusual names; SQLite only has "main".
+        const from =
+          adapter.dialect === "sqlite"
+            ? quoteIdent(adapter.dialect, d.table)
+            : `${quoteIdent(adapter.dialect, d.schema)}.${quoteIdent(adapter.dialect, d.table)}`;
+        const sample = await adapter.execute(`SELECT * FROM ${from} LIMIT 3`, target, { readOnly: true, timeoutMs });
+        const sampleText = formatRows(sample.columns, sample.rows, { maxBytes: Math.floor(maxBytes / 4) }).text;
         return ok(
-          [
-            `Table ${d.schema}.${d.table}`,
-            "",
-            "Columns:",
-            ...columnLines,
-            "",
-            `Primary key: ${d.primaryKey.length ? `(${d.primaryKey.join(", ")})` : "none"}`,
-            "",
-            "Sample rows:",
-            sampleText,
-          ].join("\n"),
+          capped(
+            [
+              `Table ${d.schema}.${d.table}`,
+              "",
+              "Columns:",
+              ...columnLines,
+              "",
+              `Primary key: ${d.primaryKey.length ? `(${d.primaryKey.join(", ")})` : "none"}`,
+              "",
+              "Sample rows:",
+              sampleText,
+            ].join("\n"),
+          ),
         );
       } catch (err) {
         return fail(message(err));
@@ -173,10 +197,17 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
         const result = await adapter.execute(limited, target, { readOnly: true, timeoutMs });
         const more = result.rows.length > maxRows;
         const rows = more ? result.rows.slice(0, maxRows) : result.rows;
-        const formatted = formatRows(result.columns, rows, { maxBytes });
-        const truncated = more || formatted.truncated;
-        const footer = `${formatted.shownRows} row(s) shown · truncated: ${truncated ? "yes" : "no"} · ${Date.now() - started} ms`;
-        const hint = truncated ? "\nMore rows exist. Aggregate, filter, or page with LIMIT/OFFSET." : "";
+        // Leave room for the footer and hint so the whole response stays within maxBytes.
+        const formatted = formatRows(result.columns, rows, { maxBytes: Math.max(1000, maxBytes - 300) });
+        // Bytes win over rows: when the byte budget cut the table, paging alone does not help.
+        const reason = formatted.truncated ? "bytes" : more ? "rows" : null;
+        const footer = `${formatted.shownRows} row(s) shown · truncated: ${reason ? `yes (${reason})` : "no"} · ${Date.now() - started} ms`;
+        const hint =
+          reason === "bytes"
+            ? "\nRow budget exhausted: the response hit its byte limit. Select fewer or narrower columns, or aggregate."
+            : reason === "rows"
+              ? "\nMore rows exist. Aggregate, filter, or page with LIMIT/OFFSET."
+              : "";
         return ok(`${formatted.text}\n\n${footer}${hint}`);
       } catch (err) {
         return fail(`Query failed: ${message(err)}`);
@@ -203,7 +234,12 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
     async (uri, variables) => {
       const raw = variables.schema;
       const schemaName = decodeURIComponent(Array.isArray(raw) ? raw[0] : raw);
-      return { contents: [{ uri: uri.href, mimeType: "text/plain", text: await adapter.getSchemaText(schemaName) }] };
+      const text = clipText(
+        await adapter.getSchemaText(schemaName),
+        maxBytes,
+        "\n…(schema truncated at the response byte budget; use list_tables and describe_table for the rest)",
+      );
+      return { contents: [{ uri: uri.href, mimeType: "text/plain", text }] };
     },
   );
 

@@ -7,6 +7,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openSqlite } from "../db/sqlite-driver.js";
 import { SQLiteAdapter } from "../db/sqlite.js";
 import { createChatDBMcpServer } from "../mcp/server.js";
+import type { DatabaseAdapter, QueryResultRaw, TableDescription } from "../db/types.js";
+import type { DatabaseDialect } from "../types.js";
 
 let dir: string;
 let adapter: SQLiteAdapter;
@@ -90,7 +92,7 @@ describe("ChatDB MCP server", () => {
   it("run_sql truncates at maxRows and says so", async () => {
     const small = await connect({ maxRows: 5 });
     const text = textOf(await small.callTool({ name: "run_sql", arguments: { sql: "SELECT * FROM orders" } }));
-    expect(text).toMatch(/5 row\(s\) shown · truncated: yes/);
+    expect(text).toMatch(/5 row\(s\) shown · truncated: yes \(rows\)/);
     expect(text).toContain("More rows exist");
     await small.close();
   });
@@ -117,5 +119,147 @@ describe("ChatDB MCP server", () => {
   it("serves the explore-database prompt", async () => {
     const prompt = await client.getPrompt({ name: "explore-database" });
     expect((prompt.messages[0].content as any).text).toContain("list_tables");
+  });
+});
+
+// A scripted adapter for output-size and SQL-shape checks that need data SQLite fixtures make awkward.
+function fakeAdapter(
+  dialect: DatabaseDialect,
+  overrides: Partial<DatabaseAdapter> & { executed?: string[] } = {},
+): DatabaseAdapter & { executed: string[] } {
+  const executed: string[] = overrides.executed ?? [];
+  const base: DatabaseAdapter = {
+    dialect,
+    defaultSchema: dialect === "sqlite" ? "main" : "public",
+    async execute(sql: string): Promise<QueryResultRaw> {
+      executed.push(sql);
+      return { columns: ["id"], rows: [{ id: 1 }], rowCount: 1 };
+    },
+    async rawQuery() {
+      return [];
+    },
+    async getSchemaText() {
+      return "t(id integer)";
+    },
+    async listSchemas() {
+      return ["public"];
+    },
+    async listTables() {
+      return ["t"];
+    },
+    async getColumns() {
+      return [];
+    },
+    async describeTable(table: string, schemaName?: string): Promise<TableDescription> {
+      return { table, schema: schemaName ?? "public", columns: [{ name: "id", type: "integer", nullable: false, default: null }], primaryKey: [], foreignKeys: [] };
+    },
+    async estimateRowCounts() {
+      return {};
+    },
+    async close() {},
+  };
+  return Object.assign(base, overrides, { executed });
+}
+
+async function connectTo(adapterIn: DatabaseAdapter, maxResponseBytes?: number) {
+  const server = createChatDBMcpServer({ adapter: adapterIn, maxResponseBytes });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  const c = new Client({ name: "test", version: "0.0.0" });
+  await c.connect(clientTransport);
+  return c;
+}
+
+const wideColumns = Array.from({ length: 1500 }, (_, i) => `c${i}_${"x".repeat(150)}`);
+
+describe("ChatDB MCP server byte caps", () => {
+  it("describe_table caps the column list and the whole response", async () => {
+    const a = fakeAdapter("sqlite", {
+      async describeTable(table: string) {
+        return {
+          table,
+          schema: "main",
+          columns: wideColumns.map((name) => ({ name, type: "TEXT", nullable: true, default: `'${"d".repeat(100)}'` })),
+          primaryKey: [],
+          foreignKeys: [],
+        };
+      },
+      async execute() {
+        return { columns: wideColumns, rows: [Object.fromEntries(wideColumns.map((c) => [c, "d".repeat(100)]))], rowCount: 1 };
+      },
+    });
+    const c = await connectTo(a);
+    const text = textOf(await c.callTool({ name: "describe_table", arguments: { table: "wide" } }));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(40_000);
+    expect(text).toMatch(/\(\d+ more column\(s\) not shown\)/);
+    expect(text).toContain("Sample rows:");
+    await c.close();
+  });
+
+  it("run_sql keeps wide rows within the budget and says the byte budget cut them", async () => {
+    const a = fakeAdapter("sqlite", {
+      async execute() {
+        const row = Object.fromEntries(wideColumns.slice(0, 50).map((c) => [c, "v".repeat(150)]));
+        return { columns: wideColumns.slice(0, 50), rows: Array.from({ length: 100 }, () => row), rowCount: 100 };
+      },
+    });
+    const c = await connectTo(a);
+    const text = textOf(await c.callTool({ name: "run_sql", arguments: { sql: "SELECT * FROM wide" } }));
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(40_000);
+    expect(text).toMatch(/truncated: yes \(bytes\)/);
+    expect(text).toContain("Row budget exhausted");
+    expect(text).not.toContain("More rows exist");
+    await c.close();
+  });
+
+  it("clips error messages that echo a huge value", async () => {
+    const a = fakeAdapter("postgresql", {
+      async execute() {
+        throw new Error(`invalid input syntax for type integer: "${"z".repeat(3_000_000)}"`);
+      },
+    });
+    const c = await connectTo(a);
+    const result: any = await c.callTool({ name: "run_sql", arguments: { sql: "SELECT t::int FROM bigcell" } });
+    expect(result.isError).toBe(true);
+    expect(Buffer.byteLength(textOf(result))).toBeLessThanOrEqual(2048);
+    expect(textOf(result)).toContain("Query failed: invalid input syntax");
+    await c.close();
+  });
+
+  it("caps the schema resource with a truncation note", async () => {
+    const a = fakeAdapter("sqlite", {
+      async getSchemaText() {
+        return Array.from({ length: 5000 }, (_, i) => `table_${i}(id integer, name text)`).join("\n");
+      },
+    });
+    const c = await connectTo(a, 10_000);
+    const res = await c.readResource({ uri: "chatdb://schema/main" });
+    const text = (res.contents[0] as any).text as string;
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(10_000);
+    expect(text).toContain("schema truncated");
+    await c.close();
+  });
+});
+
+describe("describe_table sample query", () => {
+  it.each([
+    ["postgresql", 'SELECT * FROM "my app"."items" LIMIT 3'],
+    ["mysql", "SELECT * FROM `my app`.`items` LIMIT 3"],
+    ["sqlite", 'SELECT * FROM "items" LIMIT 3'],
+  ] as const)("qualifies the table for %s", async (dialect, expected) => {
+    const a = fakeAdapter(dialect);
+    const c = await connectTo(a);
+    const schema = dialect === "sqlite" ? "main" : "my app";
+    await c.callTool({ name: "describe_table", arguments: { table: "items", schema } });
+    expect(a.executed).toEqual([expected]);
+    await c.close();
+  });
+
+  it("quotes a hostile schema name", async () => {
+    const a = fakeAdapter("postgresql");
+    const c = await connectTo(a);
+    await c.callTool({ name: "describe_table", arguments: { table: "items", schema: 'my"; DROP TABLE x; --' } });
+    expect(a.executed).toEqual(['SELECT * FROM "my""; DROP TABLE x; --"."items" LIMIT 3']);
+    await c.close();
   });
 });
