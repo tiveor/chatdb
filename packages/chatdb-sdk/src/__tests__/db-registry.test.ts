@@ -20,7 +20,7 @@ vi.mock("../db/sqlite.js", () => ({
   SQLiteAdapter: class MockSQLite {
     dialect = "sqlite";
     defaultSchema = "main";
-    constructor(public filePath: string) {}
+    constructor(public filePath: string, public driver?: string, public timeout?: number) {}
   },
 }));
 
@@ -84,9 +84,22 @@ describe("resolveDatabaseAdapter", () => {
     expect(adapter.filePath).toBe("mydata.db");
   });
 
+  it("passes the query timeout to the SQLite adapter", async () => {
+    const adapter: any = await resolveDatabaseAdapter("./data.sqlite", 2500);
+    expect(adapter.timeout).toBe(2500);
+    expect(adapter.driver).toBeUndefined();
+  });
+
   it("throws for unrecognized URL", async () => {
     await expect(resolveDatabaseAdapter("ftp://something")).rejects.toThrow(ChatDBError);
     await expect(resolveDatabaseAdapter("ftp://something")).rejects.toThrow("Cannot detect database dialect");
+  });
+
+  it("does not echo the password of an unrecognized URL", async () => {
+    // A typo in the scheme is the common way to reach this error with real credentials.
+    const err = await resolveDatabaseAdapter("postgresq://alice:S3cretPW@db.internal/app").catch((e) => e);
+    expect(err.message).toContain("postgresq://alice:***@db.internal/app");
+    expect(err.message).not.toContain("S3cretPW");
   });
 
   // === Config object ===

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { parseMcpArgs, redactUrl, silenceSqliteExperimentalWarning } from "../mcp/cli.js";
+import { parseMcpArgs, probeDatabase, redactUrl, silenceSqliteExperimentalWarning } from "../mcp/cli.js";
+import type { DatabaseAdapter } from "../db/types.js";
 
 describe("parseMcpArgs", () => {
   it("reads flags with defaults", () => {
@@ -26,6 +27,33 @@ describe("redactUrl", () => {
   it("hides passwords", () => {
     expect(redactUrl("postgresql://user:secret@host:5432/db")).toBe("postgresql://user:***@host:5432/db");
     expect(redactUrl("./file.sqlite")).toBe("./file.sqlite");
+  });
+
+  it("hides passwords with unencoded delimiters", () => {
+    expect(redactUrl("postgresql://user:pa/ss@host/db")).toBe("postgresql://user:***@host/db");
+    expect(redactUrl("postgresql://user:p@ss@host/db")).toBe("postgresql://user:***@host/db");
+  });
+});
+
+describe("probeDatabase", () => {
+  const adapterWith = (listSchemas: () => Promise<string[]>) => ({ listSchemas }) as unknown as DatabaseAdapter;
+
+  it("resolves when the database answers", async () => {
+    await expect(probeDatabase(adapterWith(async () => ["public"]), 1000)).resolves.toBeUndefined();
+  });
+
+  it("passes the driver error through", async () => {
+    const adapter = adapterWith(async () => {
+      throw new Error('password authentication failed for user "alice"');
+    });
+    await expect(probeDatabase(adapter, 1000)).rejects.toThrow(/password authentication failed/);
+  });
+
+  it("times out when the database never answers", async () => {
+    const adapter = adapterWith(() => new Promise(() => {}));
+    const started = Date.now();
+    await expect(probeDatabase(adapter, 50)).rejects.toThrow(/timed out after 50 ms/);
+    expect(Date.now() - started).toBeLessThan(1000);
   });
 });
 

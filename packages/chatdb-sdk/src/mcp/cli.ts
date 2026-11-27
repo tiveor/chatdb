@@ -1,7 +1,9 @@
 import { parseArgs } from "node:util";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { resolveDatabaseAdapter } from "../db/registry.js";
+import type { DatabaseAdapter } from "../db/types.js";
 import { ensureDemoDatabase } from "../demo/index.js";
+import { redactSecrets, redactUrl } from "../utils/redact.js";
 import { VERSION } from "../version.js";
 import { createChatDBMcpServer } from "./server.js";
 
@@ -45,8 +47,29 @@ export function parseMcpArgs(argv: string[], env: Record<string, string | undefi
   };
 }
 
-export function redactUrl(url: string): string {
-  return url.replace(/\/\/([^:@/]+):([^@/]+)@/, "//$1:***@");
+export { redactUrl };
+
+/** How long shutdown may take before the process exits anyway (a pool can hang on a dead host). */
+const SHUTDOWN_DEADLINE_MS = 2000;
+
+const errorMessage = (err: unknown) => (err instanceof Error ? err.message : String(err));
+
+/** Reject if `promise` does not settle within `ms`. */
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms} ms`)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Check that the database answers before telling the client we are serving. A wrong host,
+ * password or database name then fails at startup with a clear message instead of on every
+ * tool call.
+ */
+export async function probeDatabase(adapter: DatabaseAdapter, timeoutMs: number): Promise<void> {
+  await withTimeout(adapter.listSchemas(), timeoutMs, "connection");
 }
 
 export function printMcpHelp(): void {
@@ -109,21 +132,50 @@ export async function runMcpCli(argv: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const adapter = await resolveDatabaseAdapter(url, options.timeoutMs);
-  const server = createChatDBMcpServer({
-    adapter,
-    schema: options.schema,
-    maxRows: options.maxRows,
-    timeoutMs: options.timeoutMs,
-  });
-  await server.connect(new StdioServerTransport());
+  let adapter: DatabaseAdapter | undefined;
+  let server: ReturnType<typeof createChatDBMcpServer> | undefined;
+  let exiting = false;
+
+  // Idempotent: signals, stdin closing and the transport closing can all fire, in any order.
+  const shutdown = (code: number) => {
+    if (exiting) return;
+    exiting = true;
+    // Hard deadline first: pool.end() waits for in-flight connects, which can hang on a dead host.
+    setTimeout(() => process.exit(code), SHUTDOWN_DEADLINE_MS).unref();
+    void (async () => {
+      await server?.close().catch(() => {});
+      await adapter?.close().catch(() => {});
+      process.exit(code);
+    })();
+  };
+
+  try {
+    adapter = await resolveDatabaseAdapter(url, options.timeoutMs);
+    try {
+      await probeDatabase(adapter, options.timeoutMs);
+    } catch (err) {
+      throw new Error(`cannot connect to ${redactUrl(url)}: ${errorMessage(err)}`);
+    }
+    server = createChatDBMcpServer({
+      adapter,
+      schema: options.schema,
+      maxRows: options.maxRows,
+      timeoutMs: options.timeoutMs,
+    });
+    server.server.onclose = () => shutdown(0);
+    await server.connect(new StdioServerTransport());
+  } catch (err) {
+    // No stack trace: this is a configuration problem, and the message is all the user needs.
+    console.error(`chatdb mcp: ${redactSecrets(errorMessage(err), url)}`);
+    shutdown(1);
+    return;
+  }
   console.error(`chatdb mcp v${VERSION}: serving ${adapter.dialect} ${redactUrl(url)} (read-only)`);
 
-  const shutdown = async () => {
-    await server.close().catch(() => {});
-    await adapter.close().catch(() => {});
-    process.exit(0);
-  };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", () => shutdown(0));
+  process.on("SIGTERM", () => shutdown(0));
+  // The stdio transport does not watch for end of input. When the client goes away, stdin
+  // closes; without this the open pool keeps the process alive.
+  process.stdin.on("end", () => shutdown(0));
+  process.stdin.on("close", () => shutdown(0));
 }
