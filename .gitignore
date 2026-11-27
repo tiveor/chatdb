@@ -41,3 +41,6 @@ Thumbs.db
 idea
 # PDFs generated from a Markdown file of the same name (foo.md -> foo.pdf); external PDFs must be added with git add -f
 *.pdf
+
+# Test coverage output
+coverage/

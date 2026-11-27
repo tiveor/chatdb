@@ -38,19 +38,16 @@
     "test:coverage": "vitest run --coverage",
     "prepublishOnly": "pnpm run build"
   },
-  "dependencies": {},
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "mysql2": "^3.11.0",
+    "pg": "^8.13.0",
+    "zod": "^4.0.0"
+  },
   "peerDependencies": {
-    "pg": "^8.0.0",
-    "mysql2": "^3.0.0",
-    "better-sqlite3": "^11.0.0"
+    "better-sqlite3": ">=11.0.0"
   },
   "peerDependenciesMeta": {
-    "pg": {
-      "optional": true
-    },
-    "mysql2": {
-      "optional": true
-    },
     "better-sqlite3": {
       "optional": true
     }
@@ -58,16 +55,15 @@
   "devDependencies": {
     "tsup": "^8.0.0",
     "typescript": "^5.6.0",
-    "pg": "^8.13.0",
     "@types/pg": "^8.11.0",
-    "mysql2": "^3.11.0",
     "better-sqlite3": "^11.0.0",
     "@types/better-sqlite3": "^7.6.0",
     "vitest": "^2.0.0",
-    "@vitest/coverage-v8": "^2.0.0"
+    "@vitest/coverage-v8": "^2.0.0",
+    "@types/node": "^22.13.0"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.13"
   },
   "keywords": [
     "database",
@@ -81,6 +77,10 @@
     "sqlite",
     "openai",
     "anthropic",
-    "ollama"
+    "ollama",
+    "mcp",
+    "model-context-protocol",
+    "claude",
+    "cursor"
   ]
 }

@@ -1,15 +1,19 @@
 {
   "name": "chatdb",
   "private": true,
+  "packageManager": "pnpm@12.4.1",
   "scripts": {
     "dev": "concurrently \"pnpm --filter server dev\" \"pnpm --filter client dev\"",
     "dev:server": "pnpm --filter server dev",
-    "dev:client": "pnpm --filter client dev"
-  },
-  "pnpm": {
-    "onlyBuiltDependencies": ["esbuild"]
+    "dev:client": "pnpm --filter client dev",
+    "build": "pnpm --filter @tiveor/chatdb build",
+    "test": "pnpm --filter @tiveor/chatdb test",
+    "typecheck": "pnpm --filter @tiveor/chatdb lint",
+    "changeset": "changeset",
+    "release": "pnpm --filter @tiveor/chatdb build && changeset publish"
   },
   "devDependencies": {
+    "@changesets/cli": "^2.29.0",
     "concurrently": "^9.1.0"
   }
 }
