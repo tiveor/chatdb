@@ -5,6 +5,8 @@ import { DatabaseError } from "../utils/errors.js";
 const mockClient = {
   query: vi.fn(),
   release: vi.fn(),
+  on: vi.fn(),
+  removeListener: vi.fn(),
 };
 const mockPool = {
   connect: vi.fn().mockResolvedValue(mockClient),
@@ -38,10 +40,12 @@ describe("PostgresAdapter", () => {
   // === execute ===
 
   const CONTROL = /^(BEGIN|SET LOCAL|ROLLBACK|COMMIT)/;
+  // The user query is issued as a config object ({ text, queryMode }); control statements as strings.
+  const textOf = (q: unknown) => (typeof q === "string" ? q : (q as { text: string }).text);
   function respondWith(result: unknown) {
-    mockClient.query.mockImplementation(async (sql: string) => (CONTROL.test(sql) ? undefined : result));
+    mockClient.query.mockImplementation(async (q: unknown) => (CONTROL.test(textOf(q)) ? undefined : result));
   }
-  const issued = () => mockClient.query.mock.calls.map((c) => c[0]);
+  const issued = () => mockClient.query.mock.calls.map((c) => textOf(c[0]));
 
   it("execute runs the query inside a read-only transaction", async () => {
     respondWith({ fields: [{ name: "id" }, { name: "name" }], rows: [{ id: 1, name: "Alice" }], rowCount: 1 });
@@ -59,6 +63,51 @@ describe("PostgresAdapter", () => {
     expect(result.rowCount).toBe(1);
   });
 
+  it("execute sends the user query with the extended protocol so only one statement runs", async () => {
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1; COMMIT; INSERT INTO t VALUES (3)");
+    const userCall = mockClient.query.mock.calls.find((c) => typeof c[0] !== "string");
+    expect(userCall?.[0]).toEqual({ text: "SELECT 1; COMMIT; INSERT INTO t VALUES (3)", queryMode: "extended" });
+    // Control statements stay plain strings; nothing else is sent as a raw string.
+    expect(mockClient.query.mock.calls.filter((c) => typeof c[0] === "string").every((c) => CONTROL.test(c[0]))).toBe(
+      true,
+    );
+  });
+
+  it("execute listens for client errors while checked out and removes the listener after", async () => {
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1");
+    expect(mockClient.on).toHaveBeenCalledWith("error", expect.any(Function));
+    const handler = mockClient.on.mock.calls[0][1];
+    expect(mockClient.removeListener).toHaveBeenCalledWith("error", handler);
+    expect(mockClient.release).toHaveBeenCalledWith();
+  });
+
+  it("execute survives a client error event and destroys the broken client", async () => {
+    const killed = new Error("terminating connection due to administrator command");
+    mockClient.query.mockImplementation(async (q: unknown) => {
+      if (CONTROL.test(textOf(q))) return undefined;
+      // Simulate the backend dying mid-query: the client emits 'error', then the query rejects.
+      const handler = mockClient.on.mock.calls.find((c) => c[0] === "error")?.[1];
+      handler(killed);
+      throw killed;
+    });
+    await expect(adapter.execute("SELECT pg_sleep(3)")).rejects.toThrow(DatabaseError);
+    expect(mockClient.release).toHaveBeenCalledWith(killed);
+  });
+
+  it("execute destroys the client when ROLLBACK fails", async () => {
+    const rollbackErr = new Error("connection lost");
+    mockClient.query.mockImplementation(async (q: unknown) => {
+      const text = textOf(q);
+      if (text === "ROLLBACK") throw rollbackErr;
+      if (CONTROL.test(text)) return undefined;
+      throw new Error("boom");
+    });
+    await expect(adapter.execute("SELECT 1")).rejects.toThrow("boom");
+    expect(mockClient.release).toHaveBeenCalledWith(rollbackErr);
+  });
+
   it("execute honors a timeout override", async () => {
     respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1", "public", { timeoutMs: 250 });
@@ -73,14 +122,15 @@ describe("PostgresAdapter", () => {
   });
 
   it("execute rolls back, releases and wraps errors", async () => {
-    mockClient.query.mockImplementation(async (sql: string) => {
-      if (CONTROL.test(sql)) return undefined;
+    mockClient.query.mockImplementation(async (q: unknown) => {
+      if (CONTROL.test(textOf(q))) return undefined;
       throw new Error("cannot execute INSERT in a read-only transaction");
     });
 
     await expect(adapter.execute("INSERT INTO t VALUES (1)")).rejects.toThrow(DatabaseError);
     expect(issued().at(-1)).toBe("ROLLBACK");
-    expect(mockClient.release).toHaveBeenCalled();
+    // ROLLBACK succeeded, so the client goes back to the pool.
+    expect(mockClient.release).toHaveBeenCalledWith();
   });
 
   it("execute sanitizes schema name", async () => {

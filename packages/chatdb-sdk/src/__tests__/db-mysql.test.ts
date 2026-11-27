@@ -4,6 +4,7 @@ import { DatabaseError } from "../utils/errors.js";
 const mockConn = {
   query: vi.fn(),
   release: vi.fn(),
+  destroy: vi.fn(),
 };
 const mockPool = {
   query: vi.fn(),
@@ -11,13 +12,16 @@ const mockPool = {
   getConnection: vi.fn().mockResolvedValue(mockConn),
 };
 
+const createPool = vi.fn().mockImplementation(() => mockPool);
 vi.mock("mysql2/promise", () => ({
-  default: {
-    createPool: vi.fn().mockImplementation(() => mockPool),
-  },
+  default: { createPool },
 }));
 
 const { MySQLAdapter } = await import("../db/mysql.js");
+
+function sqlError(message: string, errno: number): Error {
+  return Object.assign(new Error(message), { errno });
+}
 
 describe("MySQLAdapter", () => {
   let adapter: InstanceType<typeof MySQLAdapter>;
@@ -62,6 +66,7 @@ describe("MySQLAdapter", () => {
     expect(issued()).toEqual([
       "USE `mydb`",
       "SET SESSION max_execution_time = 10000",
+      "SET SESSION TRANSACTION READ ONLY",
       "START TRANSACTION READ ONLY",
       "SELECT * FROM users",
       "ROLLBACK",
@@ -72,6 +77,20 @@ describe("MySQLAdapter", () => {
     expect(mockConn.release).toHaveBeenCalled();
   });
 
+  it("creates the pool with multipleStatements disabled", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1");
+    expect(createPool).toHaveBeenCalledWith(expect.objectContaining({ multipleStatements: false }));
+  });
+
+  it("execute makes the session read-only so DDL's implicit commit cannot escape", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1");
+    const calls = issued();
+    expect(calls.indexOf("SET SESSION TRANSACTION READ ONLY")).toBeLessThan(calls.indexOf("START TRANSACTION READ ONLY"));
+    expect(calls.indexOf("SET SESSION TRANSACTION READ ONLY")).toBeGreaterThanOrEqual(0);
+  });
+
   it("execute without schema skips USE", async () => {
     respondWith([{ n: 1 }], [{ name: "n" }]);
     await adapter.execute("SELECT 1 AS n");
@@ -79,13 +98,36 @@ describe("MySQLAdapter", () => {
     expect(issued()[0]).toBe("SET SESSION max_execution_time = 10000");
   });
 
-  it("execute keeps going when max_execution_time is unsupported (MariaDB)", async () => {
+  it("execute falls back to max_statement_time when max_execution_time is unknown (MariaDB)", async () => {
     mockConn.query.mockImplementation(async (sql: string) => {
-      if (sql.startsWith("SET SESSION")) throw new Error("Unknown system variable 'max_execution_time'");
+      if (sql.startsWith("SET SESSION max_execution_time")) {
+        throw sqlError("Unknown system variable 'max_execution_time'", 1193);
+      }
       return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
     });
-    const result = await adapter.execute("SELECT 1 AS n");
+    const result = await adapter.execute("SELECT 1 AS n", undefined, { timeoutMs: 2500 });
     expect(result.rowCount).toBe(1);
+    expect(issued()).toContain("SET SESSION max_statement_time = 2.500");
+  });
+
+  it("execute rethrows timeout errors other than unknown variable", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SET SESSION max_execution_time")) throw sqlError("Lost connection to server", 2013);
+      return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
+    });
+    await expect(adapter.execute("SELECT 1 AS n")).rejects.toThrow("Lost connection");
+    expect(issued()).not.toContain("SELECT 1 AS n");
+  });
+
+  it("execute destroys the connection when ROLLBACK fails", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (sql === "ROLLBACK") throw new Error("connection lost");
+      if (CONTROL.test(sql)) return [[], []];
+      throw new Error("boom");
+    });
+    await expect(adapter.execute("SELECT 1")).rejects.toThrow("boom");
+    expect(mockConn.destroy).toHaveBeenCalled();
+    expect(mockConn.release).not.toHaveBeenCalled();
   });
 
   it("execute rolls back, releases and wraps errors", async () => {
@@ -96,12 +138,19 @@ describe("MySQLAdapter", () => {
     await expect(adapter.execute("INSERT INTO t VALUES (1)", "mydb")).rejects.toThrow(DatabaseError);
     expect(issued().at(-1)).toBe("ROLLBACK");
     expect(mockConn.release).toHaveBeenCalled();
+    expect(mockConn.destroy).not.toHaveBeenCalled();
   });
 
   it("execute commits when readOnly is false", async () => {
     respondWith([], []);
     await adapter.execute("SELECT 1", undefined, { readOnly: false, timeoutMs: 500 });
-    expect(issued()).toEqual(["SET SESSION max_execution_time = 500", "START TRANSACTION", "SELECT 1", "COMMIT"]);
+    expect(issued()).toEqual([
+      "SET SESSION max_execution_time = 500",
+      "SET SESSION TRANSACTION READ WRITE",
+      "START TRANSACTION",
+      "SELECT 1",
+      "COMMIT",
+    ]);
   });
 
   // === rawQuery ===

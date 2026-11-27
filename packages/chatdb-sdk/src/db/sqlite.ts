@@ -33,6 +33,13 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     const conn = await this.getConn();
     try {
       const stmt = conn.prepare(sql);
+      // The read-only handle still lets some statements through: VACUUM INTO writes a new
+      // file, ATTACH persists on the cached connection, and CREATE TEMP or PRAGMA
+      // assignments change session state. None of them return rows, so only allow
+      // statements that do.
+      if (!stmt.returnsRows()) {
+        throw new Error("Only statements that return rows are allowed");
+      }
       const rows = stmt.all();
       const columns = rows.length > 0 ? Object.keys(rows[0]) : stmt.columnNames();
       return { columns, rows, rowCount: rows.length };

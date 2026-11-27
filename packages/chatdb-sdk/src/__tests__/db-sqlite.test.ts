@@ -4,6 +4,7 @@ import { DatabaseError } from "../utils/errors.js";
 const mockStmt = {
   all: vi.fn(),
   columns: vi.fn(),
+  reader: true,
 };
 const mockDb = {
   prepare: vi.fn().mockReturnValue(mockStmt),
@@ -22,6 +23,7 @@ describe("SQLiteAdapter", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDb.prepare.mockReturnValue(mockStmt);
+    mockStmt.reader = true;
     MockDatabase.mockImplementation(() => mockDb);
     adapter = new SQLiteAdapter("./test.db");
   });
@@ -66,6 +68,15 @@ describe("SQLiteAdapter", () => {
 
     await expect(adapter.execute("SELECT * FROM nonexistent")).rejects.toThrow(DatabaseError);
     await expect(adapter.execute("SELECT * FROM nonexistent")).rejects.toThrow("no such table");
+  });
+
+  it("execute rejects statements that do not return rows without running them", async () => {
+    mockStmt.reader = false;
+    await expect(adapter.execute("VACUUM INTO '/tmp/x.db'")).rejects.toThrow(DatabaseError);
+    await expect(adapter.execute("VACUUM INTO '/tmp/x.db'")).rejects.toThrow(
+      "Only statements that return rows are allowed",
+    );
+    expect(mockStmt.all).not.toHaveBeenCalled();
   });
 
   it("execute opens db in readonly mode", async () => {

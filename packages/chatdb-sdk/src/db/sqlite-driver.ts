@@ -6,6 +6,11 @@ export interface SqliteStatement {
   all(...params: unknown[]): Record<string, unknown>[];
   run(...params: unknown[]): unknown;
   columnNames(): string[];
+  /**
+   * True when the statement produces a result set (SELECT, CTE, row-returning PRAGMA,
+   * or a write with RETURNING). VACUUM, ATTACH, CREATE and PRAGMA assignments return false.
+   */
+  returnsRows(): boolean;
 }
 
 export interface SqliteConnection {
@@ -68,6 +73,7 @@ function wrapBetterSqlite(Database: any, path: string, readOnly: boolean): Sqlit
             return [];
           }
         },
+        returnsRows: () => stmt.reader === true,
       };
     },
     exec: (sql) => {
@@ -88,6 +94,16 @@ function wrapNodeSqlite(DatabaseSync: any, path: string, readOnly: boolean): Sql
         all: (...params) => stmt.all(...params).map((row: Record<string, unknown>) => ({ ...row })),
         run: (...params) => stmt.run(...params),
         columnNames: () => (typeof stmt.columns === "function" ? stmt.columns().map((c: any) => c.name) : []),
+        returnsRows: () => {
+          // StatementSync.columns() exists from Node 22.16 / 23.11. Without it there is no
+          // way to tell, so fail closed instead of running a statement that may write.
+          if (typeof stmt.columns !== "function") {
+            throw new Error(
+              "This Node.js version's node:sqlite cannot inspect statements. Use Node.js >= 22.16 or install better-sqlite3.",
+            );
+          }
+          return stmt.columns().length > 0;
+        },
       };
     },
     exec: (sql) => {

@@ -41,12 +41,22 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
     const { readOnly = true, timeoutMs = this.timeout } = options;
     const pool = await this.getPool();
     const client = await pool.connect();
+    // While checked out, the pool no longer listens for this client's errors. Without a
+    // listener, a backend that dies mid-query (e.g. pg_terminate_backend) emits an
+    // unhandled 'error' event and crashes the process.
+    let brokenErr: unknown = null;
+    const onError = (err: unknown) => {
+      brokenErr = err;
+    };
+    client.on("error", onError);
     const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
     try {
       await client.query(readOnly ? "BEGIN READ ONLY" : "BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);
       await client.query(`SET LOCAL search_path TO "${safeName}", public`);
-      const result = await client.query(sql);
+      // The extended protocol accepts exactly one statement. The simple protocol would run
+      // "SELECT 1; COMMIT; INSERT ..." in full and escape the read-only transaction.
+      const result = await client.query({ text: sql, queryMode: "extended" });
       await client.query(readOnly ? "ROLLBACK" : "COMMIT");
       return {
         columns: result.fields.map((f: any) => f.name),
@@ -54,10 +64,15 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
         rowCount: result.rowCount ?? 0,
       };
     } catch (err: any) {
-      await client.query("ROLLBACK").catch(() => {});
+      await client.query("ROLLBACK").catch((rollbackErr: unknown) => {
+        // The session state is unknown: make the pool destroy this client.
+        brokenErr ??= rollbackErr;
+      });
       throw new DatabaseError(err.message, this.dialect);
     } finally {
-      client.release();
+      client.removeListener("error", onError);
+      if (brokenErr) client.release(brokenErr);
+      else client.release();
     }
   }
 

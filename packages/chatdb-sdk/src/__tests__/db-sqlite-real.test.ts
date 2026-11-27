@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openSqlite, type SqliteDriverName } from "../db/sqlite-driver.js";
@@ -46,9 +46,47 @@ describe.each<SqliteDriverName>(["better-sqlite3", "node:sqlite"])("SQLiteAdapte
 
   it("rejects writes at the database level", async () => {
     const adapter = new SQLiteAdapter(file, driver);
-    await expect(adapter.execute("INSERT INTO customers (id, name) VALUES (3, 'Eve')")).rejects.toThrow(DatabaseError);
+    // RETURNING makes the INSERT return rows, so it passes the statement check and must be
+    // stopped by the read-only connection itself.
+    const write = adapter.execute("INSERT INTO customers (id, name) VALUES (3, 'Eve') RETURNING id");
+    await expect(write).rejects.toThrow(DatabaseError);
+    await expect(write).rejects.toThrow("attempt to write a readonly database");
     const check = await adapter.execute("SELECT COUNT(*) AS n FROM customers");
     expect(check.rows[0]).toEqual({ n: 2 });
+    await adapter.close();
+  });
+
+  it("runs CTEs and table-valued pragma functions", async () => {
+    const adapter = new SQLiteAdapter(file, driver);
+    const cte = await adapter.execute("WITH c AS (SELECT id FROM customers) SELECT COUNT(*) AS n FROM c");
+    expect(cte.rows).toEqual([{ n: 2 }]);
+    const info = await adapter.execute("SELECT name FROM pragma_table_info('customers') ORDER BY cid");
+    expect(info.rows.map((r) => r.name)).toEqual(["id", "name", "region"]);
+    await adapter.close();
+  });
+
+  it("rejects VACUUM INTO and creates no file", async () => {
+    const adapter = new SQLiteAdapter(file, driver);
+    const target = join(dir, `vacuum-${driver.replace(":", "_")}.db`);
+    await expect(adapter.execute(`VACUUM INTO '${target}'`)).rejects.toThrow(
+      "Only statements that return rows are allowed",
+    );
+    expect(existsSync(target)).toBe(false);
+    await adapter.close();
+  });
+
+  it.each([
+    ["ATTACH", (d: string) => `ATTACH DATABASE '${join(d, "attached.db")}' AS x`],
+    ["CREATE TEMP TABLE", () => "CREATE TEMP TABLE tt(a)"],
+    ["PRAGMA assignment", () => "PRAGMA writable_schema=1"],
+  ])("rejects %s", async (_label, build) => {
+    const adapter = new SQLiteAdapter(file, driver);
+    await expect(adapter.execute(build(dir))).rejects.toThrow("Only statements that return rows are allowed");
+    // Nothing persisted on the cached connection.
+    const dbs = await adapter.execute("SELECT name FROM pragma_database_list ORDER BY seq");
+    expect(dbs.rows.map((r) => r.name)).not.toContain("x");
+    await expect(adapter.execute("SELECT * FROM temp.tt")).rejects.toThrow(/no such table/);
+    expect(existsSync(join(dir, "attached.db"))).toBe(false);
     await adapter.close();
   });
 });

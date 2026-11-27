@@ -35,6 +35,8 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
         uri: this.connectionString,
         connectionLimit: this.poolSize,
         connectTimeout: this.timeout,
+        // mysql2's default, stated explicitly: execute() must run exactly one statement.
+        multipleStatements: false,
       });
     }
     return this.pool;
@@ -45,16 +47,16 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     const pool = await this.getPool();
     // One connection for the whole sequence: USE and the transaction must share a session.
     const conn = await pool.getConnection();
+    let broken = false;
     try {
       if (schema) {
         const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
         await conn.query(`USE \`${safeName}\``);
       }
-      try {
-        await conn.query(`SET SESSION max_execution_time = ${Math.max(1, Math.floor(timeoutMs))}`);
-      } catch {
-        // MariaDB does not have max_execution_time; the pool connectTimeout still applies.
-      }
+      await this.setStatementTimeout(conn, Math.max(1, Math.floor(timeoutMs)));
+      // DDL (CREATE, DROP, TRUNCATE, ALTER) commits implicitly and then runs outside the
+      // READ ONLY transaction. A read-only session makes it fail with ERROR 1792 as well.
+      await conn.query(readOnly ? "SET SESSION TRANSACTION READ ONLY" : "SET SESSION TRANSACTION READ WRITE");
       await conn.query(readOnly ? "START TRANSACTION READ ONLY" : "START TRANSACTION");
       const [rows, fields] = await conn.query(sql);
       await conn.query(readOnly ? "ROLLBACK" : "COMMIT");
@@ -64,10 +66,28 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
         rowCount: Array.isArray(rows) ? rows.length : 0,
       };
     } catch (err: any) {
-      await conn.query("ROLLBACK").catch(() => {});
+      await conn.query("ROLLBACK").catch(() => {
+        // The session state is unknown: do not return this connection to the pool.
+        broken = true;
+      });
       throw new DatabaseError(err.message, this.dialect);
     } finally {
-      conn.release();
+      if (broken) conn.destroy();
+      else conn.release();
+    }
+  }
+
+  /**
+   * MySQL caps SELECTs with max_execution_time (milliseconds). MariaDB does not know that
+   * variable (ER_UNKNOWN_SYSTEM_VARIABLE, errno 1193) and uses max_statement_time (seconds).
+   * Any other error is real and propagates.
+   */
+  private async setStatementTimeout(conn: any, timeoutMs: number): Promise<void> {
+    try {
+      await conn.query(`SET SESSION max_execution_time = ${timeoutMs}`);
+    } catch (err: any) {
+      if (err?.errno !== 1193) throw err;
+      await conn.query(`SET SESSION max_statement_time = ${(timeoutMs / 1000).toFixed(3)}`);
     }
   }
 
