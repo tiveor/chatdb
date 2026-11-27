@@ -3,8 +3,6 @@ import { DatabaseError } from "../utils/errors.js";
 
 const mockStmt = {
   all: vi.fn(),
-  columns: vi.fn(),
-  reader: true,
 };
 const mockDb = {
   prepare: vi.fn().mockReturnValue(mockStmt),
@@ -23,7 +21,6 @@ describe("SQLiteAdapter", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockDb.prepare.mockReturnValue(mockStmt);
-    mockStmt.reader = true;
     MockDatabase.mockImplementation(() => mockDb);
     adapter = new SQLiteAdapter("./test.db");
   });
@@ -33,57 +30,13 @@ describe("SQLiteAdapter", () => {
     expect(adapter.defaultSchema).toBe("main");
   });
 
-  // === execute ===
+  // execute() runs in a child process with the real driver, which vi.mock cannot reach; its
+  // behavior is covered on real files in db-sqlite-real.test.ts. These tests cover the
+  // main-thread catalog handle.
 
-  it("execute runs query and returns results", async () => {
-    mockStmt.all.mockReturnValue([
-      { id: 1, name: "Alice" },
-      { id: 2, name: "Bob" },
-    ]);
-
-    const result = await adapter.execute("SELECT * FROM users");
-    expect(mockDb.prepare).toHaveBeenCalledWith("SELECT * FROM users");
-    expect(result.columns).toEqual(["id", "name"]);
-    expect(result.rows).toEqual([
-      { id: 1, name: "Alice" },
-      { id: 2, name: "Bob" },
-    ]);
-    expect(result.rowCount).toBe(2);
-  });
-
-  it("execute handles empty results with columns fallback", async () => {
+  it("opens the catalog handle in readonly mode", async () => {
     mockStmt.all.mockReturnValue([]);
-    mockStmt.columns.mockReturnValue([{ name: "id" }, { name: "name" }]);
-
-    const result = await adapter.execute("SELECT * FROM empty_table");
-    expect(result.rows).toEqual([]);
-    expect(result.rowCount).toBe(0);
-    expect(result.columns).toEqual(["id", "name"]);
-  });
-
-  it("execute wraps errors in DatabaseError", async () => {
-    mockStmt.all.mockImplementation(() => {
-      throw new Error("no such table: nonexistent");
-    });
-
-    await expect(adapter.execute("SELECT * FROM nonexistent")).rejects.toThrow(DatabaseError);
-    await expect(adapter.execute("SELECT * FROM nonexistent")).rejects.toThrow("no such table");
-  });
-
-  it("execute rejects statements that do not return rows without running them", async () => {
-    mockStmt.reader = false;
-    await expect(adapter.execute("VACUUM INTO '/tmp/x.db'")).rejects.toThrow(DatabaseError);
-    await expect(adapter.execute("VACUUM INTO '/tmp/x.db'")).rejects.toThrow(
-      "Only statements that return rows are allowed",
-    );
-    expect(mockStmt.all).not.toHaveBeenCalled();
-  });
-
-  it("execute opens db in readonly mode", async () => {
-    mockStmt.all.mockReturnValue([]);
-    mockStmt.columns.mockReturnValue([]);
-
-    await adapter.execute("SELECT 1");
+    await adapter.rawQuery("SELECT 1");
     expect(MockDatabase).toHaveBeenCalledWith("./test.db", { readonly: true });
   });
 
@@ -114,11 +67,21 @@ describe("SQLiteAdapter", () => {
 
   // === listTables ===
 
-  it("listTables returns non-system tables", async () => {
+  it("listTables returns non-system tables and views", async () => {
     mockStmt.all.mockReturnValue([{ name: "users" }, { name: "orders" }]);
 
     const tables = await adapter.listTables();
     expect(tables).toEqual(["users", "orders"]);
+    expect(mockDb.prepare).toHaveBeenCalledWith(expect.stringContaining("type IN ('table', 'view')"));
+  });
+
+  it("listTables accepts main and rejects any other schema without querying", async () => {
+    mockStmt.all.mockReturnValue([]);
+    await expect(adapter.listTables("main")).resolves.toEqual([]);
+    mockDb.prepare.mockClear();
+    await expect(adapter.listTables("nope")).rejects.toThrow(DatabaseError);
+    await expect(adapter.listTables("nope")).rejects.toThrow('SQLite only has the "main" schema');
+    expect(mockDb.prepare).not.toHaveBeenCalled();
   });
 
   // === getColumns ===
@@ -149,10 +112,9 @@ describe("SQLiteAdapter", () => {
 
   // === close ===
 
-  it("close closes the database", async () => {
+  it("close closes the catalog handle", async () => {
     mockStmt.all.mockReturnValue([]);
-    mockStmt.columns.mockReturnValue([]);
-    await adapter.execute("SELECT 1");
+    await adapter.rawQuery("SELECT 1");
 
     await adapter.close();
     expect(mockDb.close).toHaveBeenCalled();

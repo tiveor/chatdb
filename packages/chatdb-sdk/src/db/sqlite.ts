@@ -2,16 +2,22 @@ import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
 import { BaseDatabaseAdapter } from "./base.js";
 import { openSqlite, type SqliteConnection, type SqliteDriverName } from "./sqlite-driver.js";
+import { SqliteQueryRunner } from "./sqlite-worker.js";
 import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class SQLiteAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "sqlite";
   readonly defaultSchema = "main";
+  /** Main-thread handle for catalog queries (rawQuery and the introspection built on it). */
   private conn: SqliteConnection | null = null;
+  /** Separate read-only handle in a child process for execute(), so timeouts can stop a query. */
+  private runner: SqliteQueryRunner | null = null;
 
   constructor(
     private filePath: string,
     private driver?: SqliteDriverName,
+    /** Default per-query timeout for execute(), in milliseconds. */
+    private timeout = 10_000,
   ) {
     super();
   }
@@ -29,27 +35,24 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     return this.conn;
   }
 
-  async execute(sql: string, _schema?: string, _options?: ExecuteOptions): Promise<QueryResultRaw> {
-    const conn = await this.getConn();
+  async execute(sql: string, _schema?: string, options: ExecuteOptions = {}): Promise<QueryResultRaw> {
+    const { timeoutMs = this.timeout } = options;
+    // Always read-only: SQLite has no per-statement read-only transaction, so the connection
+    // itself is the barrier. allowWrites does not apply to SQLite. The runner also rejects
+    // statements that return no rows: the read-only handle still lets VACUUM INTO write a new
+    // file, and ATTACH, CREATE TEMP or PRAGMA assignments change session state.
+    this.runner ??= new SqliteQueryRunner(this.filePath, this.driver);
     try {
-      const stmt = conn.prepare(sql);
-      // The read-only handle still lets some statements through: VACUUM INTO writes a new
-      // file, ATTACH persists on the cached connection, and CREATE TEMP or PRAGMA
-      // assignments change session state. None of them return rows, so only allow
-      // statements that do.
-      if (!stmt.returnsRows()) {
-        throw new Error("Only statements that return rows are allowed");
-      }
-      const rows = stmt.all();
-      const columns = rows.length > 0 ? Object.keys(rows[0]) : stmt.columnNames();
+      const { columns, rows } = await this.runner.run(sql, timeoutMs);
       return { columns, rows, rowCount: rows.length };
     } catch (err: any) {
-      throw new DatabaseError(err.message, this.dialect);
+      throw new DatabaseError(err?.message ?? String(err), this.dialect);
     }
   }
 
-  async describeTable(table: string): Promise<TableDescription> {
-    const name = await this.resolveTableName(table, "main");
+  async describeTable(table: string, schemaName?: string): Promise<TableDescription> {
+    // Views are included: pragma_table_info works on them, and they have no keys.
+    const name = await this.resolveTableName(table, schemaName ?? "main");
     const columns = await this.rawQuery<{ name: string; type: string; notnull: number; dflt_value: string | null; pk: number }>(
       `SELECT name, type, "notnull", dflt_value, pk FROM pragma_table_info(?)`,
       [name],
@@ -79,8 +82,8 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     return (params ? stmt.all(...params) : stmt.all()) as T[];
   }
 
-  async getColumns(): Promise<TableColumnInfo[]> {
-    const tables = await this.listTables();
+  async getColumns(schemaName?: string): Promise<TableColumnInfo[]> {
+    const tables = await this.listTables(schemaName);
     const result: TableColumnInfo[] = [];
 
     for (const tableName of tables) {
@@ -105,14 +108,21 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
     return ["main"];
   }
 
-  async listTables(): Promise<string[]> {
+  async listTables(schemaName?: string): Promise<string[]> {
+    if (schemaName !== undefined && schemaName.toLowerCase() !== "main") {
+      throw new DatabaseError(`Schema "${schemaName}" does not exist: SQLite only has the "main" schema`, this.dialect);
+    }
     const rows = await this.rawQuery<{ name: string }>(
-      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name`,
+      `SELECT name FROM sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%' ORDER BY name`,
     );
     return rows.map((r) => r.name);
   }
 
   async close(): Promise<void> {
+    if (this.runner) {
+      this.runner.close();
+      this.runner = null;
+    }
     if (this.conn) {
       this.conn.close();
       this.conn = null;
