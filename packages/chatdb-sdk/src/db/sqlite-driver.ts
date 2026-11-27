@@ -36,7 +36,7 @@ export async function openSqlite(path: string, options: OpenSqliteOptions): Prom
   }
   const nodeSqlite: any = loadNodeSqlite();
   if (!nodeSqlite?.DatabaseSync) {
-    throw new Error("No SQLite driver available. Use Node.js >= 22.13 or install better-sqlite3.");
+    throw new Error("No SQLite driver available. Use Node.js >= 22.16 or install better-sqlite3.");
   }
   return wrapNodeSqlite(nodeSqlite.DatabaseSync, path, options.readOnly);
 }

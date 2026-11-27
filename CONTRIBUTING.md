@@ -4,7 +4,7 @@ Thanks for helping. This guide gets you from clone to merged PR.
 
 ## Setup
 
-Requirements: Node.js 22.13+ and pnpm (`corepack enable`).
+Requirements: Node.js 22.16+ and pnpm (`corepack enable`).
 
 ```bash
 git clone https://github.com/tiveor/chatdb.git

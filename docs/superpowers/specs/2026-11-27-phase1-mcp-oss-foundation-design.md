@@ -16,7 +16,7 @@ claude mcp add chatdb -- npx -y @tiveor/chatdb mcp --demo
 
 Success criteria:
 
-1. That command works on a clean machine with Node ≥ 22.13 and nothing else installed. Claude Code can then answer "why did revenue drop in March?" against the demo database.
+1. That command works on a clean machine with Node ≥ 22.16 and nothing else installed. Claude Code can then answer "why did revenue drop in March?" against the demo database.
 2. The same works with `--db postgresql://…`, `--db mysql://…` and `--db ./file.sqlite`.
 3. No SQL sent through any ChatDB entry point (MCP, CLI, SDK, web app) can modify data unless the SDK user explicitly sets `allowWrites: true`.
 4. CI is green on every PR. Releases are published from CI with npm provenance.
@@ -92,8 +92,8 @@ Known limit, stated in the README: a read-only transaction does not stop every s
 Problem: `npx @tiveor/chatdb mcp` does not install optional peer dependencies, so every database driver is missing.
 
 - `pg` and `mysql2` move from optional `peerDependencies` to `dependencies`. Both are pure JS, with no native build step.
-- SQLite uses `better-sqlite3` if it is installed (it stays an optional peer dependency). Otherwise it falls back to Node's built-in `node:sqlite` (`DatabaseSync`, opened with `{ readOnly: true }`). That needs Node ≥ 22.13, which loads it without a flag. The fallback is wrapped behind the same internal interface as `better-sqlite3`: `prepare(sql).all(...params)` and column names.
-- `engines.node` becomes `>=22.13`. Node 20 reached end of life in April 2026.
+- SQLite uses `better-sqlite3` if it is installed (it stays an optional peer dependency). Otherwise it falls back to Node's built-in `node:sqlite` (`DatabaseSync`, opened with `{ readOnly: true }`). That needs Node ≥ 22.16, which loads it without a flag. The fallback is wrapped behind the same internal interface as `better-sqlite3`: `prepare(sql).all(...params)` and column names.
+- `engines.node` becomes `>=22.16`. Node 20 reached end of life in April 2026.
 - The experimental-module warning from `node:sqlite` goes to stderr, which is safe for stdio MCP.
 
 ## 4. Demo database

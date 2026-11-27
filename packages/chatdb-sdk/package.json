@@ -63,7 +63,7 @@
     "@types/node": "^22.13.0"
   },
   "engines": {
-    "node": ">=22.13"
+    "node": ">=22.16"
   },
   "keywords": [
     "database",

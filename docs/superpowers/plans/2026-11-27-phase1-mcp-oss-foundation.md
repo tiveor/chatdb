@@ -106,7 +106,7 @@ In `packages/chatdb-sdk/package.json`:
 },
 ```
 - Remove `"pg"` and `"mysql2"` from `devDependencies`, and add `"@types/node": "^22.13.0"`.
-- Set `"engines": { "node": ">=22.13" }`.
+- Set `"engines": { "node": ">=22.16" }`.
 - Add these keywords: `"mcp"`, `"model-context-protocol"`, `"claude"`, `"cursor"`.
 
 - [ ] **Step 4: Install and verify the baseline still passes**
@@ -984,7 +984,7 @@ export async function openSqlite(path: string, options: OpenSqliteOptions): Prom
   }
   const nodeSqlite: any = await import("node:sqlite").catch(() => null);
   if (!nodeSqlite?.DatabaseSync) {
-    throw new Error("No SQLite driver available. Use Node.js >= 22.13 or install better-sqlite3.");
+    throw new Error("No SQLite driver available. Use Node.js >= 22.16 or install better-sqlite3.");
   }
   return wrapNodeSqlite(nodeSqlite.DatabaseSync, path, options.readOnly);
 }
@@ -3205,7 +3205,7 @@ Every PR that changes `@tiveor/chatdb` adds a changeset: run `pnpm changeset`, p
 "@tiveor/chatdb": minor
 ---
 
-Add `chatdb mcp`, a read-only MCP server for Claude Code, Claude Desktop, Cursor and VS Code (`npx -y @tiveor/chatdb mcp --demo`). Queries now run inside database-enforced read-only transactions with timeouts, the SQL guard lexes comments and quotes before checking, SQLite works without native builds via `node:sqlite`, and `--demo` opens a bundled sample store. Requires Node.js 22.13+.
+Add `chatdb mcp`, a read-only MCP server for Claude Code, Claude Desktop, Cursor and VS Code (`npx -y @tiveor/chatdb mcp --demo`). Queries now run inside database-enforced read-only transactions with timeouts, the SQL guard lexes comments and quotes before checking, SQLite works without native builds via `node:sqlite`, and `--demo` opens a bundled sample store. Requires Node.js 22.16+.
 ```
 
 - [ ] **Step 5: Validate the YAML and commit**
@@ -3235,7 +3235,7 @@ Thanks for helping. This guide gets you from clone to merged PR.
 
 ## Setup
 
-Requirements: Node.js 22.13+ and pnpm (`corepack enable`).
+Requirements: Node.js 22.16+ and pnpm (`corepack enable`).
 
 ```bash
 git clone https://github.com/tiveor/chatdb.git
@@ -3360,7 +3360,7 @@ body:
     id: node
     attributes:
       label: Node.js version and OS
-      placeholder: "Node 22.13, macOS 26"
+      placeholder: "Node 22.16, macOS 26"
 ```
 `.github/ISSUE_TEMPLATE/feature_request.yml`:
 ```yaml
@@ -3423,7 +3423,7 @@ git commit -m "docs: add contributing guide, security policy, code of conduct an
 
 - [ ] **Step 1: Read the current READMEs**
 
-Read `README.md` and `packages/chatdb-sdk/README.md` in full. The SDK, CLI, web app and LLM setup sections are kept but moved below the new MCP sections. Fix any facts the new code changed: Node 22.13+, drivers now bundled, the SQLite fallback.
+Read `README.md` and `packages/chatdb-sdk/README.md` in full. The SDK, CLI, web app and LLM setup sections are kept but moved below the new MCP sections. Fix any facts the new code changed: Node 22.16+, drivers now bundled, the SQLite fallback.
 
 - [ ] **Step 2: Write the new top of the root `README.md`**
 
@@ -3531,7 +3531,7 @@ Results are capped by rows and bytes so one wide table can't flood the model's c
 
 ## Requirements
 
-Node.js 22.13+. Drivers for PostgreSQL and MySQL are included. SQLite uses Node's built-in `node:sqlite`, or `better-sqlite3` if you have it installed.
+Node.js 22.16+. Drivers for PostgreSQL and MySQL are included. SQLite uses Node's built-in `node:sqlite`, or `better-sqlite3` if you have it installed.
 
 ---
 ````
@@ -3539,7 +3539,7 @@ Then keep the existing `## Use as npm Package` section and everything after it, 
 - Change `npm install @tiveor/chatdb pg    # or mysql2, or better-sqlite3` to `npm install @tiveor/chatdb`.
 - In the CLI section, add `npx @tiveor/chatdb --demo -k sk-...` as the first example.
 - In Tech Stack, change "zero deps" to "PostgreSQL and MySQL drivers included, ESM + CJS".
-- In Prerequisites, change Node to `>= 22.13`.
+- In Prerequisites, change Node to `>= 22.16`.
 - Add a `## Contributing` section at the end: `See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).`
 
 - [ ] **Step 3: Update `packages/chatdb-sdk/README.md`**
@@ -3591,7 +3591,7 @@ Under `## [Unreleased]`, add:
 - The SQL guard lexes comments, strings and dollar quotes before checking, and blocks locking clauses, `SELECT … INTO` and side-effect functions.
 - `ensureLimit` only honors a top-level trailing `LIMIT` and lowers limits above `maxRows`.
 - `pg` and `mysql2` are now regular dependencies.
-- Requires Node.js 22.13+.
+- Requires Node.js 22.16+.
 ```
 
 - [ ] **Step 6: Commit**
