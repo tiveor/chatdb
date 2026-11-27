@@ -1,11 +1,33 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
-import { BaseDatabaseAdapter } from "./base.js";
+import { BaseDatabaseAdapter, quoteIdent } from "./base.js";
 import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
+
+/**
+ * MariaDB (10.2.7+) reports the default of a nullable column without one as the string 'NULL',
+ * and string defaults as quoted literals ('abc'). MySQL reports SQL NULL and the bare value.
+ * Map MariaDB's 'NULL' to null so both describe the same column the same way. (MySQL reports a
+ * string default 'NULL' bare too, so on MySQL that rare default also reads as null.)
+ */
+function mysqlDefault(value: string | null, nullable: boolean): string | null {
+  if (value === null || value === undefined) return null;
+  if (value === "NULL" && nullable) return null;
+  return value;
+}
+
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
 
 export class MySQLAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "mysql";
   readonly defaultSchema: string;
+  /** The database named in the URL, which every new pooled connection starts in. */
+  private readonly urlDatabase: string | null;
   private pool: any = null;
 
   constructor(
@@ -16,7 +38,8 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     super();
     // Extract database name from connection string for default schema
     const match = connectionString.match(/:\/\/[^/]*\/([^/?]+)/);
-    this.defaultSchema = match?.[1] ?? "mysql";
+    this.urlDatabase = match ? safeDecode(match[1]) : null;
+    this.defaultSchema = this.urlDatabase ?? "mysql";
   }
 
   private async getPool() {
@@ -49,10 +72,12 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     const conn = await pool.getConnection();
     let broken = false;
     let timeoutVar: string | null = null;
+    let usedOtherDatabase = false;
     try {
+      // Quoted, not stripped: a stripped name ("my app" -> "myapp") can select another database.
       if (schema) {
-        const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
-        await conn.query(`USE \`${safeName}\``);
+        usedOtherDatabase = schema !== this.urlDatabase;
+        await conn.query(`USE ${quoteIdent(this.dialect, schema)}`);
       }
       timeoutVar = await this.setStatementTimeout(conn, Math.max(1, Math.floor(timeoutMs)));
       // DDL (CREATE, DROP, TRUNCATE, ALTER) commits implicitly and then runs outside the
@@ -74,18 +99,23 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
       throw new DatabaseError(err.message, this.dialect);
     } finally {
       // Session state outlives release(): undo it so rawQuery calls that later reuse this
-      // pooled connection do not inherit a short timeout or a read-only session.
-      if (!broken) broken = !(await this.resetSession(conn, timeoutVar));
+      // pooled connection do not inherit a short timeout, a read-only session or another database.
+      if (!broken) broken = !(await this.resetSession(conn, timeoutVar, usedOtherDatabase));
       if (broken) conn.destroy();
       else conn.release();
     }
   }
 
   /** Best-effort reset of the session state execute() sets. Returns false if it failed. */
-  private async resetSession(conn: any, timeoutVar: string | null): Promise<boolean> {
+  private async resetSession(conn: any, timeoutVar: string | null, usedOtherDatabase: boolean): Promise<boolean> {
     try {
       await conn.query("SET SESSION TRANSACTION READ WRITE");
       if (timeoutVar) await conn.query(`SET SESSION ${timeoutVar} = 0`);
+      if (usedOtherDatabase) {
+        // USE cannot be undone without a database to go back to; drop such a connection.
+        if (this.urlDatabase === null) return false;
+        await conn.query(`USE ${quoteIdent(this.dialect, this.urlDatabase)}`);
+      }
       return true;
     } catch {
       return false;
@@ -140,7 +170,7 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
         name: c.name,
         type: c.type,
         nullable: c.is_nullable === "YES",
-        default: c.column_default ?? null,
+        default: mysqlDefault(c.column_default, c.is_nullable === "YES"),
       })),
       primaryKey: pk.map((p) => p.name),
       foreignKeys: fks.map((f) => ({ column: f.column, referencesTable: f.ref_table, referencesColumn: f.ref_column })),
@@ -196,7 +226,7 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     const db = schemaName ?? this.defaultSchema;
     const rows = await this.rawQuery<{ TABLE_NAME: string }>(
       `SELECT TABLE_NAME FROM information_schema.TABLES
-       WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+       WHERE TABLE_SCHEMA = ? AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')
        ORDER BY TABLE_NAME`,
       [db],
     );

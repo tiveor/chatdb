@@ -10,6 +10,9 @@ import { DatabaseError } from "../../utils/errors.js";
 // second safety layer (read-only execution) on its own.
 const PG_URL = process.env.CHATDB_TEST_PG_URL;
 const MYSQL_URL = process.env.CHATDB_TEST_MYSQL_URL;
+/** A schema (Postgres) or database (MySQL) name that the old sanitizer turned into another name. */
+const PG_SCHEMA = "it my app";
+const MYSQL_DB = "it_my app";
 
 /** Resolves with the result or the error, whichever the promise settles with. */
 function settle<T>(promise: Promise<T>): Promise<T | unknown> {
@@ -33,10 +36,47 @@ describe.skipIf(!PG_URL)("PostgresAdapter integration", () => {
     );
     await adapter.rawQuery("INSERT INTO it_customers (name) VALUES ('Ada'), ('Grace')");
     await adapter.rawQuery("ANALYZE it_customers");
+    await adapter.rawQuery("CREATE VIEW it_v_customers AS SELECT id, upper(name) AS shout FROM it_customers");
+    // Same table name in public and in a schema whose name needs quoting.
+    await adapter.rawQuery(`DROP SCHEMA IF EXISTS "${PG_SCHEMA}" CASCADE`);
+    await adapter.rawQuery(`CREATE SCHEMA "${PG_SCHEMA}"`);
+    await adapter.rawQuery("DROP TABLE IF EXISTS it_items");
+    await adapter.rawQuery("CREATE TABLE it_items (id int, secret text)");
+    await adapter.rawQuery("INSERT INTO it_items VALUES (1, 'from public')");
+    await adapter.rawQuery(`CREATE TABLE "${PG_SCHEMA}".it_items (id int, label text)`);
+    await adapter.rawQuery(`INSERT INTO "${PG_SCHEMA}".it_items VALUES (2, 'from my app')`);
   });
   afterAll(async () => {
-    await adapter.rawQuery("DROP TABLE IF EXISTS it_orders, it_customers");
+    await adapter.rawQuery("DROP VIEW IF EXISTS it_v_customers");
+    await adapter.rawQuery("DROP TABLE IF EXISTS it_orders, it_customers, it_items");
+    await adapter.rawQuery(`DROP SCHEMA IF EXISTS "${PG_SCHEMA}" CASCADE`);
     await adapter.close();
+  });
+
+  it("runs queries in a schema whose name needs quoting, not in public", async () => {
+    const result = await adapter.execute("SELECT * FROM it_items", PG_SCHEMA);
+    expect(result.columns).toEqual(["id", "label"]);
+    expect(result.rows).toEqual([{ id: 2, label: "from my app" }]);
+    const d = await adapter.describeTable("it_items", PG_SCHEMA);
+    expect(d.columns.map((c) => c.name)).toEqual(["id", "label"]);
+  });
+
+  it("rejects a schema that does not exist instead of falling back to public", async () => {
+    await expect(adapter.execute("SELECT * FROM it_items", "it_no_such_schema")).rejects.toThrow(/does not exist/);
+    await expect(adapter.execute("SELECT * FROM it_items", 'my"; DROP TABLE it_items; --')).rejects.toThrow(
+      /does not exist/,
+    );
+    expect((await adapter.rawQuery("SELECT COUNT(*)::int AS n FROM it_items"))[0]).toEqual({ n: 1 });
+  });
+
+  it("lists and describes views, without keys or row estimates", async () => {
+    expect(await adapter.listTables()).toContain("it_v_customers");
+    const d = await adapter.describeTable("it_v_customers");
+    expect(d.columns.map((c) => c.name)).toEqual(["id", "shout"]);
+    expect(d.primaryKey).toEqual([]);
+    expect(d.foreignKeys).toEqual([]);
+    expect(await adapter.getSchemaText()).toContain("it_v_customers(id integer, shout text)");
+    expect(await adapter.estimateRowCounts()).not.toHaveProperty("it_v_customers");
   });
 
   it("runs a plain SELECT", async () => {
@@ -128,12 +168,56 @@ describe.skipIf(!MYSQL_URL)("MySQLAdapter integration", () => {
     await adapter.rawQuery("INSERT INTO it_orders (customer_id, total) VALUES (1, 5)");
     // Refreshes the cached TABLE_ROWS that MySQL 8 serves from information_schema.
     await adapter.rawQuery("ANALYZE TABLE it_customers, it_orders");
+    await adapter.rawQuery("CREATE OR REPLACE VIEW it_v_customers AS SELECT id, UPPER(name) AS shout FROM it_customers");
+    await adapter.rawQuery("DROP TABLE IF EXISTS it_nullable");
+    await adapter.rawQuery("CREATE TABLE it_nullable (id INT PRIMARY KEY, note VARCHAR(20) NULL, word VARCHAR(20) NULL DEFAULT 'NULL')");
+    await adapter.rawQuery(`DROP DATABASE IF EXISTS \`${MYSQL_DB}\``);
+    await adapter.rawQuery(`CREATE DATABASE \`${MYSQL_DB}\``);
+    await adapter.rawQuery(`CREATE TABLE \`${MYSQL_DB}\`.it_items (id INT, label VARCHAR(20))`);
+    await adapter.rawQuery(`INSERT INTO \`${MYSQL_DB}\`.it_items VALUES (2, 'from my app')`);
   });
   afterAll(async () => {
+    await adapter.rawQuery("DROP VIEW IF EXISTS it_v_customers");
     await adapter.rawQuery("DROP TABLE IF EXISTS it_evil");
+    await adapter.rawQuery("DROP TABLE IF EXISTS it_nullable");
     await adapter.rawQuery("DROP TABLE IF EXISTS it_orders");
     await adapter.rawQuery("DROP TABLE IF EXISTS it_customers");
+    await adapter.rawQuery(`DROP DATABASE IF EXISTS \`${MYSQL_DB}\``);
     await adapter.close();
+  });
+
+  it("runs queries in a database whose name needs quoting", async () => {
+    const result = await adapter.execute("SELECT * FROM it_items", MYSQL_DB);
+    expect(result.rows).toEqual([{ id: 2, label: "from my app" }]);
+    // USE outlives release(): the connection must be back in the URL's database afterwards.
+    const single = new MySQLAdapter(MYSQL_URL ?? "", 1, 5_000);
+    try {
+      await single.execute("SELECT 1", MYSQL_DB);
+      const [row] = await single.rawQuery<{ d: string }>("SELECT DATABASE() AS d");
+      expect(row.d).toBe(single.defaultSchema);
+    } finally {
+      await single.close();
+    }
+    await expect(adapter.execute("SELECT 1", "it_my`; DROP TABLE it_customers; --")).rejects.toThrow(DatabaseError);
+    expect(await customerCount()).toBe(2);
+  });
+
+  it("lists and describes views, without keys or row estimates", async () => {
+    expect(await adapter.listTables()).toContain("it_v_customers");
+    const d = await adapter.describeTable("it_v_customers");
+    expect(d.columns.map((c) => c.name)).toEqual(["id", "shout"]);
+    expect(d.primaryKey).toEqual([]);
+    expect(d.foreignKeys).toEqual([]);
+    expect(await adapter.getSchemaText()).toMatch(/it_v_customers\(id int, shout \w+\)/);
+    expect(await adapter.estimateRowCounts()).not.toHaveProperty("it_v_customers");
+  });
+
+  it("reports no default for a nullable column without one, on MySQL and MariaDB alike", async () => {
+    const d = await adapter.describeTable("it_nullable");
+    expect(d.columns.find((c) => c.name === "note")).toMatchObject({ nullable: true, default: null });
+    // A string default of 'NULL': MariaDB quotes it, so it survives. MySQL 8 reports it bare,
+    // the same as no default, so it reads as null there.
+    expect([null, "'NULL'"]).toContain(d.columns.find((c) => c.name === "word")?.default);
   });
 
   it("runs a plain SELECT", async () => {

@@ -39,11 +39,14 @@ describe("PostgresAdapter", () => {
 
   // === execute ===
 
-  const CONTROL = /^(BEGIN|SET LOCAL|ROLLBACK|COMMIT)/;
+  const CONTROL = /^(BEGIN|SET LOCAL|ROLLBACK|COMMIT|SELECT 1 FROM pg_namespace)/;
+  const SCHEMA_CHECK = "SELECT 1 FROM pg_namespace WHERE nspname = $1";
+  // Control statements succeed; the schema check finds the schema.
+  const CONTROL_OK = { fields: [], rows: [{ "?column?": 1 }], rowCount: 1 };
   // The user query is issued as a config object ({ text, queryMode }); control statements as strings.
   const textOf = (q: unknown) => (typeof q === "string" ? q : (q as { text: string }).text);
   function respondWith(result: unknown) {
-    mockClient.query.mockImplementation(async (q: unknown) => (CONTROL.test(textOf(q)) ? undefined : result));
+    mockClient.query.mockImplementation(async (q: unknown) => (CONTROL.test(textOf(q)) ? CONTROL_OK : result));
   }
   const issued = () => mockClient.query.mock.calls.map((c) => textOf(c[0]));
 
@@ -54,7 +57,8 @@ describe("PostgresAdapter", () => {
     expect(issued()).toEqual([
       "BEGIN READ ONLY",
       "SET LOCAL statement_timeout = 10000",
-      'SET LOCAL search_path TO "public", public',
+      SCHEMA_CHECK,
+      'SET LOCAL search_path TO "public"',
       "SELECT * FROM users",
       "ROLLBACK",
     ]);
@@ -66,7 +70,7 @@ describe("PostgresAdapter", () => {
   it("execute sends the user query with the extended protocol so only one statement runs", async () => {
     respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1; COMMIT; INSERT INTO t VALUES (3)");
-    const userCall = mockClient.query.mock.calls.find((c) => typeof c[0] !== "string");
+    const userCall = mockClient.query.mock.calls.find((c) => typeof c[0] !== "string" && c[0].text !== SCHEMA_CHECK);
     expect(userCall?.[0]).toEqual({ text: "SELECT 1; COMMIT; INSERT INTO t VALUES (3)", queryMode: "extended" });
     // Control statements stay plain strings; nothing else is sent as a raw string.
     expect(mockClient.query.mock.calls.filter((c) => typeof c[0] === "string").every((c) => CONTROL.test(c[0]))).toBe(
@@ -86,7 +90,7 @@ describe("PostgresAdapter", () => {
   it("execute survives a client error event and destroys the broken client", async () => {
     const killed = new Error("terminating connection due to administrator command");
     mockClient.query.mockImplementation(async (q: unknown) => {
-      if (CONTROL.test(textOf(q))) return undefined;
+      if (CONTROL.test(textOf(q))) return CONTROL_OK;
       // Simulate the backend dying mid-query: the client emits 'error', then the query rejects.
       const handler = mockClient.on.mock.calls.find((c) => c[0] === "error")?.[1];
       handler(killed);
@@ -101,7 +105,7 @@ describe("PostgresAdapter", () => {
     mockClient.query.mockImplementation(async (q: unknown) => {
       const text = textOf(q);
       if (text === "ROLLBACK") throw rollbackErr;
-      if (CONTROL.test(text)) return undefined;
+      if (CONTROL.test(text)) return CONTROL_OK;
       throw new Error("boom");
     });
     await expect(adapter.execute("SELECT 1")).rejects.toThrow("boom");
@@ -123,7 +127,7 @@ describe("PostgresAdapter", () => {
 
   it("execute rolls back, releases and wraps errors", async () => {
     mockClient.query.mockImplementation(async (q: unknown) => {
-      if (CONTROL.test(textOf(q))) return undefined;
+      if (CONTROL.test(textOf(q))) return CONTROL_OK;
       throw new Error("cannot execute INSERT in a read-only transaction");
     });
 
@@ -133,16 +137,44 @@ describe("PostgresAdapter", () => {
     expect(mockClient.release).toHaveBeenCalledWith();
   });
 
-  it("execute sanitizes schema name", async () => {
+  it("execute quotes the schema name instead of stripping characters", async () => {
     respondWith({ fields: [], rows: [], rowCount: 0 });
-    await adapter.execute("SELECT 1", "my; DROP TABLE--schema");
-    expect(issued()).toContain('SET LOCAL search_path TO "myDROPTABLE--schema", public');
+    await adapter.execute("SELECT 1", "my app");
+    expect(issued()).toContain('SET LOCAL search_path TO "my app", public');
+  });
+
+  it("execute keeps an injection attempt inside the quoted identifier", async () => {
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1", 'my"; DROP TABLE x; --');
+    expect(issued()).toContain('SET LOCAL search_path TO "my""; DROP TABLE x; --", public');
+    // The schema check binds the name as a parameter.
+    const check = mockClient.query.mock.calls.find((c) => typeof c[0] !== "string" && c[0].text === SCHEMA_CHECK);
+    expect(check?.[0].values).toEqual(['my"; DROP TABLE x; --']);
+  });
+
+  it("execute rejects a schema that does not exist instead of falling back to public", async () => {
+    mockClient.query.mockImplementation(async (q: unknown) => {
+      const text = textOf(q);
+      if (text === SCHEMA_CHECK) return { fields: [], rows: [], rowCount: 0 };
+      if (CONTROL.test(text)) return CONTROL_OK;
+      return { fields: [{ name: "id" }], rows: [{ id: 1 }], rowCount: 1 };
+    });
+    await expect(adapter.execute("SELECT * FROM items", "nope")).rejects.toThrow('Schema "nope" does not exist');
+    expect(issued()).not.toContain("SELECT * FROM items");
+    expect(issued().at(-1)).toBe("ROLLBACK");
   });
 
   it("execute defaults schema to public", async () => {
     respondWith({ fields: [], rows: [], rowCount: 0 });
     await adapter.execute("SELECT 1");
-    expect(issued()).toContain('SET LOCAL search_path TO "public", public');
+    expect(issued()).toContain('SET LOCAL search_path TO "public"');
+  });
+
+  it("sets a connect timeout on the pool", async () => {
+    const pg: any = await import("pg");
+    respondWith({ fields: [], rows: [], rowCount: 0 });
+    await adapter.execute("SELECT 1");
+    expect(pg.default.Pool).toHaveBeenCalledWith(expect.objectContaining({ connectionTimeoutMillis: 10_000 }));
   });
 
   it("execute handles null rowCount", async () => {

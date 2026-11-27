@@ -1,6 +1,6 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
-import { BaseDatabaseAdapter } from "./base.js";
+import { BaseDatabaseAdapter, quoteIdent } from "./base.js";
 import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class PostgresAdapter extends BaseDatabaseAdapter {
@@ -32,6 +32,8 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
         connectionString: this.connectionString,
         max: this.poolSize,
         statement_timeout: this.timeout,
+        // Without it, connecting to an unreachable host waits for the OS TCP timeout (minutes).
+        connectionTimeoutMillis: this.timeout,
       });
     }
     return this.pool;
@@ -49,11 +51,10 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
       brokenErr = err;
     };
     client.on("error", onError);
-    const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
     try {
       await client.query(readOnly ? "BEGIN READ ONLY" : "BEGIN");
       await client.query(`SET LOCAL statement_timeout = ${Math.max(1, Math.floor(timeoutMs))}`);
-      await client.query(`SET LOCAL search_path TO "${safeName}", public`);
+      await this.setSearchPath(client, schema);
       // The extended protocol accepts exactly one statement. The simple protocol would run
       // "SELECT 1; COMMIT; INSERT ..." in full and escape the read-only transaction.
       const result = await client.query({ text: sql, queryMode: "extended" });
@@ -74,6 +75,20 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
       if (brokenErr) client.release(brokenErr);
       else client.release();
     }
+  }
+
+  /**
+   * Point unqualified names at `schema`. Postgres silently skips a search_path entry that does
+   * not exist, which would run the query against public instead, so a missing schema is an error.
+   * public stays as a fallback after the user's schema: extensions (PostGIS, citext, hstore,
+   * pg_trgm, ...) install their functions, types and operators there, and queries against other
+   * schemas rely on them, as with the server's default search_path ("$user", public).
+   */
+  private async setSearchPath(client: any, schema: string): Promise<void> {
+    const found = await client.query({ text: "SELECT 1 FROM pg_namespace WHERE nspname = $1", values: [schema] });
+    if (!found.rows?.length) throw new DatabaseError(`Schema "${schema}" does not exist`, this.dialect);
+    const path = schema === "public" ? quoteIdent(this.dialect, schema) : `${quoteIdent(this.dialect, schema)}, public`;
+    await client.query(`SET LOCAL search_path TO ${path}`);
   }
 
   async describeTable(table: string, schemaName = "public"): Promise<TableDescription> {
@@ -155,7 +170,7 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
        FROM information_schema.tables t
        JOIN information_schema.columns c
          ON t.table_name = c.table_name AND t.table_schema = c.table_schema
-       WHERE t.table_schema = $1 AND t.table_type = 'BASE TABLE'
+       WHERE t.table_schema = $1 AND t.table_type IN ('BASE TABLE', 'VIEW')
        ORDER BY t.table_name, c.ordinal_position`,
       [schemaName],
     );
@@ -178,7 +193,7 @@ export class PostgresAdapter extends BaseDatabaseAdapter {
   async listTables(schemaName = "public"): Promise<string[]> {
     const rows = await this.rawQuery<{ table_name: string }>(
       `SELECT table_name FROM information_schema.tables
-       WHERE table_schema = $1 AND table_type = 'BASE TABLE'
+       WHERE table_schema = $1 AND table_type IN ('BASE TABLE', 'VIEW')
        ORDER BY table_name`,
       [schemaName],
     );

@@ -33,6 +33,18 @@ describe("PostgresAdapter.describeTable", () => {
     });
   });
 
+  it("lists views next to base tables, and keeps row estimates to tables", async () => {
+    const adapter = new PostgresAdapter("postgresql://localhost/test");
+    const spy = vi.spyOn(adapter, "rawQuery").mockResolvedValue([] as any);
+    await adapter.listTables("public");
+    await adapter.getColumns("public");
+    await adapter.estimateRowCounts("public");
+    const [listSql, columnsSql, estimateSql] = spy.mock.calls.map((c) => c[0]);
+    expect(listSql).toContain("table_type IN ('BASE TABLE', 'VIEW')");
+    expect(columnsSql).toContain("table_type IN ('BASE TABLE', 'VIEW')");
+    expect(estimateSql).toContain("relkind IN ('r', 'p')");
+  });
+
   it("returns non-negative row estimates only", async () => {
     const adapter = new PostgresAdapter("postgresql://localhost/test");
     vi.spyOn(adapter, "rawQuery").mockResolvedValue([
@@ -66,6 +78,33 @@ describe("MySQLAdapter.describeTable", () => {
     expect(d.primaryKey).toEqual(["id"]);
     expect(d.foreignKeys).toEqual([{ column: "customer_id", referencesTable: "customers", referencesColumn: "id" }]);
     expect(d.columns[0]).toEqual({ name: "id", type: "int", nullable: false, default: null });
+  });
+
+  it("maps MariaDB's 'NULL' default of a nullable column to null", async () => {
+    const adapter = new MySQLAdapter("mysql://root@localhost/shop");
+    vi.spyOn(adapter, "rawQuery").mockImplementation(async (sql: string) => {
+      if (sql.includes("information_schema.TABLES")) return [{ TABLE_NAME: "orders" }] as any;
+      if (sql.includes("information_schema.COLUMNS")) {
+        return [
+          { name: "note", type: "varchar(20)", is_nullable: "YES", column_default: "NULL" },
+          { name: "status", type: "varchar(20)", is_nullable: "NO", column_default: "'new'" },
+          { name: "qty", type: "int(11)", is_nullable: "YES", column_default: "3" },
+        ] as any;
+      }
+      return [] as any;
+    });
+    const d = await adapter.describeTable("orders");
+    expect(d.columns.map((c) => c.default)).toEqual([null, "'new'", "3"]);
+  });
+
+  it("lists views next to base tables, and keeps row estimates to tables", async () => {
+    const adapter = new MySQLAdapter("mysql://root@localhost/shop");
+    const spy = vi.spyOn(adapter, "rawQuery").mockResolvedValue([] as any);
+    await adapter.listTables();
+    await adapter.estimateRowCounts();
+    const [listSql, estimateSql] = spy.mock.calls.map((c) => c[0]);
+    expect(listSql).toContain("TABLE_TYPE IN ('BASE TABLE', 'VIEW')");
+    expect(estimateSql).toContain("TABLE_TYPE = 'BASE TABLE'");
   });
 
   it("returns row estimates from information_schema", async () => {

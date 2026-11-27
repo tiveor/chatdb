@@ -93,6 +93,35 @@ describe("MySQLAdapter", () => {
     expect(calls.indexOf("SET SESSION TRANSACTION READ ONLY")).toBeGreaterThanOrEqual(0);
   });
 
+  it("execute quotes the database name instead of stripping characters", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1", "my app");
+    expect(issued()[0]).toBe("USE `my app`");
+  });
+
+  it("execute switches back to the URL's database before releasing the connection", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1", "other");
+    expect(issued()[0]).toBe("USE `other`");
+    expect(issued().at(-1)).toBe("USE `mydb`");
+    expect(mockConn.release).toHaveBeenCalled();
+    expect(mockConn.destroy).not.toHaveBeenCalled();
+  });
+
+  it("execute destroys the connection after USE when the URL names no database", async () => {
+    const noDb = new MySQLAdapter("mysql://root@localhost", 5, 10_000);
+    respondWith([], []);
+    await noDb.execute("SELECT 1", "other");
+    expect(mockConn.destroy).toHaveBeenCalled();
+    expect(mockConn.release).not.toHaveBeenCalled();
+  });
+
+  it("execute keeps an injection attempt inside the quoted identifier", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1", "my`; DROP TABLE x; --");
+    expect(issued()[0]).toBe("USE `my``; DROP TABLE x; --`");
+  });
+
   it("execute without schema skips USE", async () => {
     respondWith([{ n: 1 }], [{ name: "n" }]);
     await adapter.execute("SELECT 1 AS n");
