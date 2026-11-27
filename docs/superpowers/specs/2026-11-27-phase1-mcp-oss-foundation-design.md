@@ -72,7 +72,7 @@ ChatDB treats this as two layers. The database-enforced layer is the real barrie
 - Same rules as today: the statement must start with `SELECT` or `WITH`, only one statement is allowed, and a trailing `;` is allowed.
 - Additionally blocked keywords: `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`, `INTO` (covers `SELECT … INTO new_table`), `LOCK`, `CALL`, `MERGE`, `REPLACE`, `VACUUM`, `ANALYZE`, `ATTACH`, `DETACH`, `PRAGMA`, `LOAD`, `HANDLER`, `OUTFILE`, `DUMPFILE`.
 - Blocked functions (case-insensitive, matched as `name\s*\(`): `pg_terminate_backend`, `pg_cancel_backend`, `pg_sleep*`, `pg_reload_conf`, `pg_rotate_logfile`, `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `lo_import`, `lo_export`, `lo_*`, `dblink*`, `set_config`, `pg_advisory*`, `sleep`, `benchmark`, `load_file`, `get_lock`, `release_lock`.
-- `ensureLimit` ignores `LIMIT` that appears inside a stripped string or comment. It only treats a top-level trailing `LIMIT n` as an existing limit. If there is no LIMIT, the query is wrapped as `SELECT * FROM (<sql>) AS _chatdb_q LIMIT n`. This also handles `UNION`, and `ORDER BY` without a limit.
+- `ensureLimit` checks for a trailing `LIMIT n [OFFSET m]` on the stripped text, so a `LIMIT` inside a string, a comment or a subquery doesn't count. If there is none, it appends `LIMIT n`. In Postgres, MySQL and SQLite a trailing LIMIT applies to the whole `UNION` and keeps `ORDER BY` working. An existing LIMIT larger than `maxRows` is lowered to `maxRows`.
 
 ### Layer 2: database-enforced read-only
 
@@ -97,7 +97,7 @@ Problem: `npx @tiveor/chatdb mcp` does not install optional peer dependencies, s
 
 ## 4. Demo database
 
-- `--demo`, for both `mcp` and the CLI REPL, opens a fictional store called "Northwind Coffee Co." It is generated on first use into `~/.cache/chatdb/demo-v1.sqlite` (or `$XDG_CACHE_HOME/chatdb/`). It is written to a temporary file and renamed into place, then opened read-only.
+- `--demo`, for both `mcp` and the CLI REPL, opens a fictional store called "Brewline Coffee Co." It is generated on first use into `~/.cache/chatdb/demo-v1.sqlite` (or `$XDG_CACHE_HOME/chatdb/`). It is written to a temporary file and renamed into place, then opened read-only.
 - The generator is `src/demo/generate.ts`. It uses a seeded PRNG (mulberry32), so the output is the same on every machine. Target: under 1 s and under 3 MB.
 - Tables: `customers`, `products`, `categories`, `orders`, `order_items`, `reviews`, `refunds`, `web_events`. The data covers 2 years ending on a fixed date, 2026-10-31, so answers stay stable.
 - Patterns built into the data, so exploration finds real stories:
