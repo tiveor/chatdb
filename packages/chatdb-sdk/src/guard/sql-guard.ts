@@ -97,6 +97,11 @@ interface ScanResult {
   ambiguity?: string;
   /** A string, identifier or comment ran to the end of the input. */
   unterminated: boolean;
+  /**
+   * A string, quoted identifier, dollar quote or block comment that never closes (a trailing
+   * line comment without a newline is fine). Names the construct.
+   */
+  unterminatedToken?: string;
 }
 
 // Identifier characters in Postgres, MySQL and SQLite: letters, digits, _, $ and non-ASCII.
@@ -125,6 +130,7 @@ class Scanner {
   private i = 0;
   private ambiguity: string | undefined;
   private unterminated = false;
+  private unterminatedToken: string | undefined;
   /** Inside a MySQL executable comment: index of the first raw "*" + "/" after its marker. */
   private executableRawClose: number | null = null;
 
@@ -150,9 +156,15 @@ class Scanner {
     }
     if (this.executableRawClose !== null) {
       this.unterminated = true;
+      this.unterminatedToken ??= "block comment";
       if (this.executableRawClose !== -1) this.flag("Ambiguous MySQL executable comment.");
     }
-    return { text: this.out, ambiguity: this.ambiguity, unterminated: this.unterminated };
+    return {
+      text: this.out,
+      ambiguity: this.ambiguity,
+      unterminated: this.unterminated,
+      unterminatedToken: this.unterminatedToken,
+    };
   }
 
   private flag(message: string): void {
@@ -160,8 +172,9 @@ class Scanner {
   }
 
   /** Skip to the end of input for a construct that never closes. */
-  private runToEnd(): number {
+  private runToEnd(token: string): number {
     this.unterminated = true;
+    this.unterminatedToken ??= token;
     return this.sql.length;
   }
 
@@ -230,7 +243,7 @@ class Scanner {
 
     const end = this.commentEnd(i);
     this.out += " ";
-    this.i = end === -1 ? this.runToEnd() : end;
+    this.i = end === -1 ? this.runToEnd("block comment") : end;
     return true;
   }
 
@@ -271,7 +284,7 @@ class Scanner {
       if (inner.unterminated || inner.ambiguity) this.flag("Ambiguous optimizer hint.");
     }
     this.out += this.mode === "rewrite" ? sql.slice(i, stop) : ` ${body} `;
-    if (end === -1) this.unterminated = true;
+    if (end === -1) this.runToEnd("block comment");
     this.i = stop;
     return true;
   }
@@ -316,7 +329,7 @@ class Scanner {
       }
       j++;
     }
-    const stop = closed ? j + 1 : this.runToEnd();
+    const stop = closed ? j + 1 : this.runToEnd(isString ? "string literal" : "quoted identifier");
     const contents = sql.slice(i + 1, closed ? j : sql.length);
 
     if (this.mode === "rewrite") {
@@ -341,7 +354,7 @@ class Scanner {
   private bracketIdentifier(): boolean {
     const { sql, i } = this;
     const end = sql.indexOf("]", i + 1);
-    const stop = end === -1 ? this.runToEnd() : end + 1;
+    const stop = end === -1 ? this.runToEnd("bracket identifier") : end + 1;
     this.out += this.mode === "rewrite" ? sql.slice(i, stop) : " " + sql.slice(i + 1, end === -1 ? stop : end) + " ";
     this.i = stop;
     return true;
@@ -355,7 +368,7 @@ class Scanner {
     const tag = matchAt(DOLLAR_TAG, sql, i);
     if (!tag) return false;
     const end = sql.indexOf(tag, i + tag.length);
-    const stop = end === -1 ? this.runToEnd() : end + tag.length;
+    const stop = end === -1 ? this.runToEnd("dollar-quoted string") : end + tag.length;
     this.out += this.mode === "rewrite" ? sql.slice(i, stop) : "''";
     this.i = stop;
     return true;
@@ -405,10 +418,17 @@ export function stripComments(sql: string, dialect?: DatabaseDialect): string {
   return scan(sql, "rewrite", primaryLexing(dialect)).text;
 }
 
-/** Checks one lexing of the statement; returns the error message, if any. */
-function checkLexing(sql: string, lexing: Lexing): string | undefined {
-  const { text, ambiguity } = scan(sql, "mask", lexing);
+const unterminatedError = (token: string) => `Unterminated ${token}.`;
+
+/**
+ * Checks one lexing of the statement; returns the error message, if any. An unterminated token
+ * is rejected only when `strict` is set: under a secondary lexing it usually means that reading
+ * is not the server's (Postgres 'C:\' is a closed string unless backslash escapes are on).
+ */
+function checkLexing(sql: string, lexing: Lexing, strict: boolean): string | undefined {
+  const { text, ambiguity, unterminatedToken } = scan(sql, "mask", lexing);
   if (ambiguity) return ambiguity;
+  if (strict && unterminatedToken) return unterminatedError(unterminatedToken);
 
   const masked = text.trim().replace(/;\s*$/, "").trim();
   // Leading parentheses are allowed: (SELECT ...) UNION (SELECT ...)
@@ -439,8 +459,17 @@ export function validateSQL(
   // MySQL ends a # comment at a NUL byte and keeps lexing; no lexing here models that.
   if (sql.includes("\0")) return { valid: false, error: "NUL characters are not allowed in queries." };
 
-  for (const lexing of validationLexings(options.dialect)) {
-    const error = checkLexing(sql, lexing);
+  // With a known dialect, the primary lexing is the server's default configuration: a token it
+  // leaves open is a malformed query. With no dialect there is no primary reading, so reject only
+  // when every lexing leaves a token open.
+  const lexings = validationLexings(options.dialect);
+  if (!options.dialect) {
+    const tokens = lexings.map((l) => scan(sql, "mask", l).unterminatedToken);
+    if (tokens.every(Boolean)) return { valid: false, error: unterminatedError(tokens[0]!) };
+  }
+  const primary = options.dialect ? primaryLexing(options.dialect) : undefined;
+  for (const lexing of lexings) {
+    const error = checkLexing(sql, lexing, lexing === primary);
     if (error) return { valid: false, error };
   }
   return { valid: true };

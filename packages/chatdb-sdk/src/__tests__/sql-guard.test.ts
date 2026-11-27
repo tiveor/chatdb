@@ -573,9 +573,9 @@ describe("prepareReadOnlySql", () => {
   });
 
   it("revalidates the rewritten SQL that is actually sent", () => {
-    // The input passes: the unterminated identifier is empty and the ";" is trailing. After
+    // The input passes: the quoted identifier is empty and the ";" is trailing. After
     // ensureLimit appends LIMIT, the ";" is no longer trailing and the rewrite fails the check.
-    const sql = 'SELECT 1; "';
+    const sql = 'SELECT 1; ""';
     expect(validateSQL(sql, { dialect: "postgresql" })).toEqual({ valid: true });
     expect(validateSQL(ensureLimit(sql, 10, "postgresql"), { dialect: "postgresql" }).valid).toBe(false);
 
@@ -587,5 +587,56 @@ describe("prepareReadOnlySql", () => {
   it("skips the checks but keeps the LIMIT when writes are allowed", () => {
     expect(prepareReadOnlySql("DELETE FROM t", { maxRows: 10, allowWrites: true }))
       .toEqual({ ok: true, sql: "DELETE FROM t LIMIT 10" });
+  });
+});
+
+describe("unterminated tokens", () => {
+  it.each([
+    ["postgresql", "SELECT 'abc", "string literal"],
+    ["postgresql", 'SELECT "abc', "quoted identifier"],
+    ["postgresql", "SELECT $$abc", "dollar-quoted string"],
+    ["postgresql", "SELECT $tag$abc$$", "dollar-quoted string"],
+    ["postgresql", "SELECT 1 /* abc", "block comment"],
+    ["postgresql", "SELECT 1 /* a /* b */", "block comment"],
+    ["postgresql", "SELECT E'abc\\'", "string literal"],
+    ["mysql", "SELECT 'abc\\'", "string literal"],
+    ["mysql", 'SELECT "abc', "string literal"],
+    ["mysql", "SELECT `abc", "quoted identifier"],
+    ["mysql", "SELECT 1 /*! abc", "block comment"],
+    ["mysql", "SELECT 1 /*+ abc", "block comment"],
+    ["sqlite", "SELECT 'abc", "string literal"],
+    ["sqlite", "SELECT [abc", "bracket identifier"],
+    ["sqlite", "SELECT 1 /* abc", "block comment"],
+  ] as const)("%s rejects %s", (dialect, sql, token) => {
+    expect(validateSQL(sql, { dialect })).toEqual({ valid: false, error: `Unterminated ${token}.` });
+  });
+
+  it("does not reject tokens that only a secondary lexing leaves open", () => {
+    // Standard Postgres strings take no backslash escapes, so 'C:\' is closed.
+    expect(validateSQL("SELECT 'C:\\'", { dialect: "postgresql" })).toEqual({ valid: true });
+    expect(validateSQL("SELECT 'C:\\' AS p FROM t", { dialect: "postgresql" })).toEqual({ valid: true });
+    // MySQL with NO_BACKSLASH_ESCAPES reads 'it\'s' differently, but the default mode closes it.
+    expect(validateSQL("SELECT 'it\\'s'", { dialect: "mysql" })).toEqual({ valid: true });
+  });
+
+  it("keeps a trailing line comment without a newline valid", () => {
+    for (const dialect of ["postgresql", "mysql", "sqlite", undefined] as const) {
+      expect(validateSQL("SELECT 1 -- trailing note", { dialect })).toEqual({ valid: true });
+    }
+    expect(validateSQL("SELECT 1 # note", { dialect: "mysql" })).toEqual({ valid: true });
+  });
+
+  it("with an unknown dialect, rejects only when every lexing leaves a token open", () => {
+    expect(validateSQL("SELECT 'abc").valid).toBe(false);
+    expect(validateSQL("SELECT 'abc").error).toMatch(/^Unterminated/);
+    // Closed in standard Postgres and SQLite, open only where backslashes escape.
+    expect(validateSQL("SELECT 'C:\\'")).toEqual({ valid: true });
+  });
+
+  it("prepareReadOnlySql rejects an unterminated input", () => {
+    expect(prepareReadOnlySql("SELECT 'abc", { maxRows: 10, dialect: "postgresql" })).toEqual({
+      ok: false,
+      error: "Unterminated string literal.",
+    });
   });
 });
