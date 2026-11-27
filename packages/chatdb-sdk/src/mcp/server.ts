@@ -2,7 +2,7 @@ import { McpServer, ResourceTemplate } from "@modelcontextprotocol/sdk/server/mc
 import { z } from "zod";
 import { quoteIdent } from "../db/base.js";
 import type { DatabaseAdapter } from "../db/types.js";
-import { ensureLimit, validateSQL } from "../guard/sql-guard.js";
+import { prepareReadOnlySql } from "../guard/sql-guard.js";
 import { VERSION } from "../version.js";
 import { formatRows } from "./format.js";
 
@@ -162,12 +162,12 @@ export function createChatDBMcpServer(options: ChatDBMcpServerOptions): McpServe
     },
     async ({ sql, schema }) => {
       const target = schema ?? defaultSchema;
-      const check = validateSQL(sql, { dialect: adapter.dialect });
-      if (!check.valid) {
-        return fail(`Rejected: ${check.error} Only a single read-only SELECT or WITH statement is allowed.`);
-      }
       // Ask for one extra row so we can tell the model that more rows exist.
-      const limited = ensureLimit(sql, maxRows + 1, adapter.dialect);
+      const prepared = prepareReadOnlySql(sql, { maxRows: maxRows + 1, dialect: adapter.dialect });
+      if (!prepared.ok) {
+        return fail(`Rejected: ${prepared.error} Only a single read-only SELECT or WITH statement is allowed.`);
+      }
+      const limited = prepared.sql;
       const started = Date.now();
       try {
         const result = await adapter.execute(limited, target, { readOnly: true, timeoutMs });

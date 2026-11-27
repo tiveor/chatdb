@@ -50,11 +50,15 @@ type Flavor = "postgres" | "mysql" | "sqlite";
 
 interface Lexing {
   flavor: Flavor;
-  /** Backslash escapes inside string literals (MySQL default; off with NO_BACKSLASH_ESCAPES). */
+  /**
+   * Backslash escapes inside plain '...' strings: MySQL by default (off with NO_BACKSLASH_ESCAPES),
+   * Postgres with standard_conforming_strings = off. Postgres E'...' strings always take them.
+   */
   backslashEscapes: boolean;
 }
 
 const POSTGRES: Lexing = { flavor: "postgres", backslashEscapes: false };
+const POSTGRES_BACKSLASH: Lexing = { flavor: "postgres", backslashEscapes: true };
 const MYSQL: Lexing = { flavor: "mysql", backslashEscapes: true };
 const MYSQL_NO_BACKSLASH: Lexing = { flavor: "mysql", backslashEscapes: false };
 const SQLITE: Lexing = { flavor: "sqlite", backslashEscapes: false };
@@ -63,13 +67,14 @@ const SQLITE: Lexing = { flavor: "sqlite", backslashEscapes: false };
 function validationLexings(dialect?: DatabaseDialect): Lexing[] {
   switch (dialect) {
     case "postgresql":
-      return [POSTGRES];
+      // The setting is per session and a role can change it, so check both readings.
+      return [POSTGRES, POSTGRES_BACKSLASH];
     case "mysql":
       return [MYSQL, MYSQL_NO_BACKSLASH];
     case "sqlite":
       return [SQLITE];
     default:
-      return [POSTGRES, MYSQL, MYSQL_NO_BACKSLASH, SQLITE];
+      return [POSTGRES, POSTGRES_BACKSLASH, MYSQL, MYSQL_NO_BACKSLASH, SQLITE];
   }
 }
 
@@ -273,7 +278,8 @@ class Scanner {
 
   // Quoted text.
   // - '...' is a string everywhere, with '' as an escaped quote. Backslash escapes apply in
-  //   MySQL (unless NO_BACKSLASH_ESCAPES) and in Postgres E'...' strings.
+  //   MySQL (unless NO_BACKSLASH_ESCAPES), in Postgres E'...' strings, and in all Postgres
+  //   strings when standard_conforming_strings is off.
   // - "..." is a string in MySQL's default mode and an identifier elsewhere. ANSI_QUOTES mode
   //   (where MySQL reads "..." as an identifier) is not handled specially: without backslash
   //   escapes, both readings end at the same quote, and that lexing is always checked.
@@ -471,4 +477,30 @@ export function ensureLimit(sql: string, maxRows = 1000, dialect?: DatabaseDiale
   }
   if (Number(m[1]) <= maxRows) return body;
   return `${body.slice(0, m.index)}LIMIT ${maxRows}${m[3] ?? ""}`;
+}
+
+export interface PrepareOptions extends GuardOptions {
+  /** Row cap enforced with a trailing LIMIT or FETCH FIRST. */
+  maxRows: number;
+}
+
+/**
+ * Validate a query, cap its rows, and validate the rewritten SQL that will actually be sent.
+ * ensureLimit rewrites the text (comments removed, LIMIT added or lowered) with one lexing, so
+ * its output is checked again with every lexing before it reaches the database.
+ */
+export function prepareReadOnlySql(
+  sql: string,
+  options: PrepareOptions,
+): { ok: true; sql: string } | { ok: false; error: string } {
+  const { maxRows, ...guard } = options;
+  const input = validateSQL(sql, guard);
+  if (!input.valid) return { ok: false, error: input.error ?? "Query rejected." };
+
+  const limited = ensureLimit(sql, maxRows, guard.dialect);
+  const output = validateSQL(limited, guard);
+  if (!output.valid) {
+    return { ok: false, error: `The rewritten query was rejected: ${output.error ?? "unknown reason"}` };
+  }
+  return { ok: true, sql: limited };
 }

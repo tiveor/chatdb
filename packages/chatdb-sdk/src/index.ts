@@ -39,7 +39,15 @@ export { resolveDatabaseAdapter } from "./db/registry.js";
 export { quoteIdent } from "./db/base.js";
 
 // Guard (reusable standalone)
-export { validateSQL, ensureLimit, maskSql, stripComments, type GuardOptions } from "./guard/sql-guard.js";
+export {
+  validateSQL,
+  ensureLimit,
+  maskSql,
+  stripComments,
+  prepareReadOnlySql,
+  type GuardOptions,
+  type PrepareOptions,
+} from "./guard/sql-guard.js";
 
 // Demo data
 export { ensureDemoDatabase, generateDemoDatabase } from "./demo/index.js";

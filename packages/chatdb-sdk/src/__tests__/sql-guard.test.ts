@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { validateSQL, ensureLimit, maskSql, stripComments } from "../guard/sql-guard.js";
+import { validateSQL, ensureLimit, maskSql, stripComments, prepareReadOnlySql } from "../guard/sql-guard.js";
 
 describe("validateSQL", () => {
   // === ALLOWED QUERIES ===
@@ -532,5 +532,60 @@ describe("lexer bypass regressions", () => {
 
   it("rejects NUL characters", () => {
     rejects("SELECT 1 # \0, SLEEP(2)", "mysql");
+  });
+});
+
+// Postgres with standard_conforming_strings = off reads backslash escapes in plain '...' strings.
+describe("postgres standard_conforming_strings = off", () => {
+  it.each([
+    String.raw`SELECT 'a\' , pg_sleep(2) -- '`,
+    // Hidden from the standard reading ('' is an escaped quote), exposed when \' is the escape.
+    String.raw`SELECT 'a\'' , pg_sleep(2) -- '`,
+    String.raw`SELECT 'a\''; COMMIT; DROP TABLE victim; -- '`,
+  ])("rejects %s with postgresql and with an unknown dialect", (sql) => {
+    expect(validateSQL(sql, { dialect: "postgresql" }).valid).toBe(false);
+    expect(validateSQL(sql).valid).toBe(false);
+  });
+
+  it("still allows backslashes in normal postgres strings", () => {
+    expect(validateSQL(String.raw`SELECT 'C:\path' AS p`, { dialect: "postgresql" })).toEqual({ valid: true });
+    expect(validateSQL(String.raw`SELECT * FROM files WHERE path LIKE 'C:\\tmp\\%'`, { dialect: "postgresql" }))
+      .toEqual({ valid: true });
+  });
+});
+
+describe("prepareReadOnlySql", () => {
+  it("validates and adds a LIMIT", () => {
+    expect(prepareReadOnlySql("SELECT * FROM t", { maxRows: 10, dialect: "postgresql" }))
+      .toEqual({ ok: true, sql: "SELECT * FROM t LIMIT 10" });
+  });
+
+  it("lowers an existing LIMIT", () => {
+    expect(prepareReadOnlySql("SELECT * FROM t LIMIT 5000", { maxRows: 10, dialect: "mysql" }))
+      .toEqual({ ok: true, sql: "SELECT * FROM t LIMIT 10" });
+  });
+
+  it("rejects the input with the validateSQL error", () => {
+    expect(prepareReadOnlySql("DELETE FROM t", { maxRows: 10 })).toEqual({
+      ok: false,
+      error: validateSQL("DELETE FROM t").error,
+    });
+  });
+
+  it("revalidates the rewritten SQL that is actually sent", () => {
+    // The input passes: the unterminated identifier is empty and the ";" is trailing. After
+    // ensureLimit appends LIMIT, the ";" is no longer trailing and the rewrite fails the check.
+    const sql = 'SELECT 1; "';
+    expect(validateSQL(sql, { dialect: "postgresql" })).toEqual({ valid: true });
+    expect(validateSQL(ensureLimit(sql, 10, "postgresql"), { dialect: "postgresql" }).valid).toBe(false);
+
+    const result = prepareReadOnlySql(sql, { maxRows: 10, dialect: "postgresql" });
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.error).toMatch(/rewritten query was rejected: Multiple statements/);
+  });
+
+  it("skips the checks but keeps the LIMIT when writes are allowed", () => {
+    expect(prepareReadOnlySql("DELETE FROM t", { maxRows: 10, allowWrites: true }))
+      .toEqual({ ok: true, sql: "DELETE FROM t LIMIT 10" });
   });
 });
