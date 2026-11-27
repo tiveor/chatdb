@@ -53,11 +53,13 @@ export function printHelp(): void {
 chatdb - Chat with your database using natural language
 
 USAGE:
-  chatdb [options]
-  chatdb -q "your question" [options]
+  chatdb [options]                 Chat in the terminal (needs an LLM)
+  chatdb -q "your question"        Run one question and exit
+  chatdb mcp --demo | --db <url>   Run the read-only MCP server (no LLM needed)
 
 OPTIONS:
   -d, --database <url>    Database connection string
+      --demo              Use the bundled demo store
   -k, --api-key <key>     LLM API key (OpenAI or Anthropic)
   -l, --llm <url>         LLM endpoint URL (for Ollama/local)
   -p, --provider <type>   LLM provider: openai, anthropic, openai-compatible
@@ -84,5 +86,7 @@ EXAMPLES:
   chatdb -d postgresql://localhost/mydb -k sk-...
   chatdb -d ./data.sqlite -l http://localhost:11434
   chatdb -q "top 10 customers by revenue" --json
+  chatdb mcp --db postgresql://readonly@localhost/mydb
+  chatdb --demo -k sk-...
 `);
 }
