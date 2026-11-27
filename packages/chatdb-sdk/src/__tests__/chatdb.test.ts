@@ -41,6 +41,8 @@ function createMockDB(): DatabaseAdapter {
     listSchemas: vi.fn().mockResolvedValue(["public", "analytics"]),
     listTables: vi.fn().mockResolvedValue(["users", "orders"]),
     getColumns: vi.fn().mockResolvedValue([]),
+    describeTable: vi.fn(),
+    estimateRowCounts: vi.fn().mockResolvedValue({}),
     close: vi.fn().mockResolvedValue(undefined),
   };
 }
@@ -103,6 +105,7 @@ describe("ChatDB", () => {
     expect(mockDB.execute).toHaveBeenCalledWith(
       expect.stringContaining("SELECT COUNT(*)"),
       "public",
+      { readOnly: true, timeoutMs: 10_000 },
     );
   });
 
@@ -113,7 +116,16 @@ describe("ChatDB", () => {
     expect(mockDB.execute).toHaveBeenCalledWith(
       expect.any(String),
       "analytics",
+      expect.objectContaining({ readOnly: true }),
     );
+  });
+
+  it("query executes writable when allowWrites=true", async () => {
+    const llm = createMockLLM('{"sql":"DELETE FROM users","explanation":"deleted","chartType":"table"}');
+    vi.mocked(resolveLLMProvider).mockResolvedValue(llm);
+    const db = new ChatDB({ database: "pg://localhost/test", llm: { url: "http://localhost:1234" }, allowWrites: true });
+    await db.query("delete everyone");
+    expect(mockDB.execute).toHaveBeenCalledWith(expect.any(String), "public", { readOnly: false, timeoutMs: 10_000 });
   });
 
   it("query includes debug info when debug=true", async () => {
@@ -363,6 +375,6 @@ describe("ChatDB", () => {
       schema: "analytics",
     });
     await db.query("test");
-    expect(mockDB.execute).toHaveBeenCalledWith(expect.any(String), "analytics");
+    expect(mockDB.execute).toHaveBeenCalledWith(expect.any(String), "analytics", expect.objectContaining({ readOnly: true }));
   });
 });

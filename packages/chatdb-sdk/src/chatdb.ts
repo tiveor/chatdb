@@ -117,16 +117,20 @@ export class ChatDB {
     parsed.sql = parsed.sql.replace(schemaPrefix, "");
 
     // 7. Validate SQL
-    const validation = validateSQL(parsed.sql, { allowWrites: this.config.allowWrites });
+    const dialect = this.db.dialect;
+    const validation = validateSQL(parsed.sql, { allowWrites: this.config.allowWrites, dialect });
     if (!validation.valid) {
       throw new ValidationError(validation.error!, parsed.sql);
     }
 
     // 8. Ensure LIMIT
-    const safeSql = ensureLimit(parsed.sql, this.config.maxRows);
+    const safeSql = ensureLimit(parsed.sql, this.config.maxRows, dialect);
 
-    // 9. Execute query
-    const queryResult = await this.db.execute(safeSql, schema);
+    // 9. Execute query (read-only transaction unless writes are explicitly allowed)
+    const queryResult = await this.db.execute(safeSql, schema, {
+      readOnly: !this.config.allowWrites,
+      timeoutMs: this.config.queryTimeout,
+    });
 
     const chartType = (parsed.chartType as ChatDBResult["chartType"]) ?? "table";
 
