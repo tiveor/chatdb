@@ -76,14 +76,6 @@ describe("SQLiteAdapter", () => {
     expect(MockDatabase).toHaveBeenCalledWith("./test.db", { readonly: true });
   });
 
-  it("execute sets WAL journal mode", async () => {
-    mockStmt.all.mockReturnValue([]);
-    mockStmt.columns.mockReturnValue([]);
-
-    await adapter.execute("SELECT 1");
-    expect(mockDb.pragma).toHaveBeenCalledWith("journal_mode = WAL");
-  });
-
   // === rawQuery ===
 
   it("rawQuery executes with params", async () => {

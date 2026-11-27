@@ -1,46 +1,41 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
 import { BaseDatabaseAdapter } from "./base.js";
-import type { QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
+import { openSqlite, type SqliteConnection, type SqliteDriverName } from "./sqlite-driver.js";
+import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class SQLiteAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "sqlite";
   readonly defaultSchema = "main";
-  private db: any = null;
+  private conn: SqliteConnection | null = null;
 
-  constructor(private filePath: string) {
+  constructor(
+    private filePath: string,
+    private driver?: SqliteDriverName,
+  ) {
     super();
   }
 
-  private async getDb() {
-    if (!this.db) {
-      let Database: any;
+  private async getConn(): Promise<SqliteConnection> {
+    if (!this.conn) {
       try {
-        const mod = await import("better-sqlite3");
-        Database = mod.default ?? mod;
-      } catch {
-        throw new DatabaseError(
-          "SQLite driver not found. Install it: npm install better-sqlite3",
-          this.dialect,
-        );
+        // Always read-only: SQLite has no per-statement read-only transaction, so the
+        // connection itself is the barrier. allowWrites does not apply to SQLite.
+        this.conn = await openSqlite(this.filePath, { readOnly: true, driver: this.driver });
+      } catch (err: any) {
+        throw new DatabaseError(err.message, this.dialect);
       }
-      this.db = new Database(this.filePath, { readonly: true });
-      try { this.db.pragma("journal_mode = WAL"); } catch { /* readonly db */ }
     }
-    return this.db;
+    return this.conn;
   }
 
-  async execute(sql: string): Promise<QueryResultRaw> {
-    const db = await this.getDb();
+  async execute(sql: string, _schema?: string, _options?: ExecuteOptions): Promise<QueryResultRaw> {
+    const conn = await this.getConn();
     try {
-      const stmt = db.prepare(sql);
+      const stmt = conn.prepare(sql);
       const rows = stmt.all();
-      const columns = rows.length > 0 ? Object.keys(rows[0]) : (stmt.columns?.()?.map((c: any) => c.name) ?? []);
-      return {
-        columns,
-        rows,
-        rowCount: rows.length,
-      };
+      const columns = rows.length > 0 ? Object.keys(rows[0]) : stmt.columnNames();
+      return { columns, rows, rowCount: rows.length };
     } catch (err: any) {
       throw new DatabaseError(err.message, this.dialect);
     }
@@ -52,9 +47,9 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
   }
 
   async rawQuery<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]> {
-    const db = await this.getDb();
-    const stmt = db.prepare(sql);
-    return params ? stmt.all(...params) : stmt.all();
+    const conn = await this.getConn();
+    const stmt = conn.prepare(sql);
+    return (params ? stmt.all(...params) : stmt.all()) as T[];
   }
 
   async getColumns(): Promise<TableColumnInfo[]> {
@@ -91,9 +86,9 @@ export class SQLiteAdapter extends BaseDatabaseAdapter {
   }
 
   async close(): Promise<void> {
-    if (this.db) {
-      this.db.close();
-      this.db = null;
+    if (this.conn) {
+      this.conn.close();
+      this.conn = null;
     }
   }
 }
