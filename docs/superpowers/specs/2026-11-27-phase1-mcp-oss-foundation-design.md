@@ -28,7 +28,7 @@ Success criteria:
 - CLI subcommand: `chatdb mcp [--db <url> | --demo] [--schema <name>] [--max-rows 500] [--timeout 10000]`.
 - `--db` falls back to `DATABASE_URL`. If neither `--db` nor `--demo` is given, the command exits with a clear error on stderr.
 - Transport: stdio. Nothing but MCP protocol messages may be written to stdout. Logs and warnings go to stderr.
-- The code lives in `packages/chatdb-sdk/src/mcp/`. It is bundled as its own tsup entry (`dist/mcp/index.js`), and the CLI loads it with a dynamic `import()`. The library entry (`dist/index.js`) never imports `@modelcontextprotocol/sdk`.
+- The code lives in `packages/chatdb-sdk/src/mcp/`. It is bundled as its own tsup entry (`dist/mcp/index.js`, exported as `@tiveor/chatdb/mcp` for programmatic use), and the CLI loads it with a dynamic `import()`. tsup keeps `dependencies` external, so the MCP SDK is only loaded at runtime by the `mcp` subcommand. The library entry (`dist/index.js`) never imports `@modelcontextprotocol/sdk`.
 - New dependencies: `@modelcontextprotocol/sdk` and `zod`.
 
 ### Tools
@@ -70,8 +70,9 @@ ChatDB treats this as two layers. The database-enforced layer is the real barrie
 
 - Before checking keywords, strip `--` line comments, `/* */` block comments, single-quoted strings (including the `''` escape), double-quoted identifiers, and Postgres dollar-quoted strings (`$$…$$`, `$tag$…$tag$`).
 - Same rules as today: the statement must start with `SELECT` or `WITH`, only one statement is allowed, and a trailing `;` is allowed.
-- Additionally blocked keywords: `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`, `INTO` (covers `SELECT … INTO new_table`), `LOCK`, `CALL`, `MERGE`, `REPLACE`, `VACUUM`, `ANALYZE`, `ATTACH`, `DETACH`, `PRAGMA`, `LOAD`, `HANDLER`, `OUTFILE`, `DUMPFILE`.
-- Blocked functions (case-insensitive, matched as `name\s*\(`): `pg_terminate_backend`, `pg_cancel_backend`, `pg_sleep*`, `pg_reload_conf`, `pg_rotate_logfile`, `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `lo_import`, `lo_export`, `lo_*`, `dblink*`, `set_config`, `pg_advisory*`, `sleep`, `benchmark`, `load_file`, `get_lock`, `release_lock`.
+- Additionally blocked keywords and phrases: `INTO` (covers `SELECT … INTO new_table`, `INTO OUTFILE` and `INTO DUMPFILE`), `MERGE`, `FOR UPDATE`, `FOR SHARE`, `FOR NO KEY UPDATE`, `FOR KEY SHARE`, and `LOCK IN SHARE MODE`. Keywords that can only start a statement (`CALL`, `VACUUM`, `ATTACH`, `PRAGMA`, `LOAD`, `REPLACE INTO`, `HANDLER`) are already rejected by the "must start with SELECT/WITH" and "single statement" rules. They are not added as bare words, because names like `REPLACE(…)` or a `load` column would be rejected by mistake.
+- MySQL executable comments (`/*! … */`) are not stripped. The guard checks their contents, because MySQL runs them. When the SQL is rewritten, optimizer hints (`/*+ … */`) are kept as they are. MySQL backslash escapes inside strings apply only when the dialect is `mysql`. Dollar quoting applies to every dialect except `mysql` and `sqlite`.
+- Blocked functions (case-insensitive, matched as `name\s*\(`): `pg_terminate_backend`, `pg_cancel_backend`, `pg_sleep*`, `pg_reload_conf`, `pg_rotate_logfile`, `pg_read_file`, `pg_read_binary_file`, `pg_ls_dir`, `pg_stat_file`, `lo_import`, `lo_export`, `lo_*`, `dblink*`, `set_config`, `pg_advisory*`, `pg_notify`, `nextval`, `setval`, `sleep`, `benchmark`, `load_file`, `get_lock`, `release_lock`, `release_all_locks`, `load_extension`, `readfile`, `writefile`.
 - `ensureLimit` checks for a trailing `LIMIT n [OFFSET m]` on the stripped text, so a `LIMIT` inside a string, a comment or a subquery doesn't count. If there is none, it appends `LIMIT n`. In Postgres, MySQL and SQLite a trailing LIMIT applies to the whole `UNION` and keeps `ORDER BY` working. An existing LIMIT larger than `maxRows` is lowered to `maxRows`.
 
 ### Layer 2: database-enforced read-only
@@ -106,7 +107,7 @@ Problem: `npx @tiveor/chatdb mcp` does not install optional peer dependencies, s
   - A revenue drop in 2026-03, caused by a shipping outage in one region, with refunds spiking at the same time.
   - Slowly rising churn among customers acquired through one paid channel.
   - A few customers who drive a large share of revenue.
-- A unit test pins the row counts and a checksum of a few aggregates.
+- Unit tests check that two generations give byte-identical table contents, that the file is under 3 MB, and that each planned pattern shows up in the data (the March dip, the refund spike, no Cold Brew sales before launch, the Q4 peak, and lower retention for one channel).
 
 ## 5. CLI changes
 
@@ -145,7 +146,7 @@ Problem: `npx @tiveor/chatdb mcp` does not install optional peer dependencies, s
 - Adapters: `describeTable` for all three dialects. For read-only, an `INSERT` inside the read-only `execute` must fail at the database level when the guard is bypassed by calling the adapter directly. For SQLite this runs locally. For Postgres and MySQL it runs in the CI integration job.
 - `node:sqlite` fallback: the SQLite adapter tests run against both backends.
 - MCP: the SDK's `InMemoryTransport` connects a `Client` to the server, which uses the demo database. Tests call each tool and check the output format, the truncation footer, and that the guard rejection comes back as `isError`.
-- Demo: deterministic counts and checksums.
+- Demo: determinism, size, and pattern checks.
 - The existing 256 tests keep passing.
 
 ## Out of scope
