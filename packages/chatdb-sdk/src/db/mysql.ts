@@ -48,12 +48,13 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     // One connection for the whole sequence: USE and the transaction must share a session.
     const conn = await pool.getConnection();
     let broken = false;
+    let timeoutVar: string | null = null;
     try {
       if (schema) {
         const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
         await conn.query(`USE \`${safeName}\``);
       }
-      await this.setStatementTimeout(conn, Math.max(1, Math.floor(timeoutMs)));
+      timeoutVar = await this.setStatementTimeout(conn, Math.max(1, Math.floor(timeoutMs)));
       // DDL (CREATE, DROP, TRUNCATE, ALTER) commits implicitly and then runs outside the
       // READ ONLY transaction. A read-only session makes it fail with ERROR 1792 as well.
       await conn.query(readOnly ? "SET SESSION TRANSACTION READ ONLY" : "SET SESSION TRANSACTION READ WRITE");
@@ -72,8 +73,22 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
       });
       throw new DatabaseError(err.message, this.dialect);
     } finally {
+      // Session state outlives release(): undo it so rawQuery calls that later reuse this
+      // pooled connection do not inherit a short timeout or a read-only session.
+      if (!broken) broken = !(await this.resetSession(conn, timeoutVar));
       if (broken) conn.destroy();
       else conn.release();
+    }
+  }
+
+  /** Best-effort reset of the session state execute() sets. Returns false if it failed. */
+  private async resetSession(conn: any, timeoutVar: string | null): Promise<boolean> {
+    try {
+      await conn.query("SET SESSION TRANSACTION READ WRITE");
+      if (timeoutVar) await conn.query(`SET SESSION ${timeoutVar} = 0`);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -81,13 +96,16 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
    * MySQL caps SELECTs with max_execution_time (milliseconds). MariaDB does not know that
    * variable (ER_UNKNOWN_SYSTEM_VARIABLE, errno 1193) and uses max_statement_time (seconds).
    * Any other error is real and propagates.
+   * Returns the name of the variable that was set, so it can be reset later.
    */
-  private async setStatementTimeout(conn: any, timeoutMs: number): Promise<void> {
+  private async setStatementTimeout(conn: any, timeoutMs: number): Promise<string> {
     try {
       await conn.query(`SET SESSION max_execution_time = ${timeoutMs}`);
+      return "max_execution_time";
     } catch (err: any) {
       if (err?.errno !== 1193) throw err;
       await conn.query(`SET SESSION max_statement_time = ${(timeoutMs / 1000).toFixed(3)}`);
+      return "max_statement_time";
     }
   }
 

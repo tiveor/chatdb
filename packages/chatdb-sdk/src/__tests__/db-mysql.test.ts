@@ -70,6 +70,8 @@ describe("MySQLAdapter", () => {
       "START TRANSACTION READ ONLY",
       "SELECT * FROM users",
       "ROLLBACK",
+      "SET SESSION TRANSACTION READ WRITE",
+      "SET SESSION max_execution_time = 0",
     ]);
     expect(result.columns).toEqual(["id", "name"]);
     expect(result.rows).toEqual([{ id: 1, name: "Alice" }]);
@@ -136,9 +138,50 @@ describe("MySQLAdapter", () => {
       throw new Error("Cannot execute statement in a READ ONLY transaction.");
     });
     await expect(adapter.execute("INSERT INTO t VALUES (1)", "mydb")).rejects.toThrow(DatabaseError);
-    expect(issued().at(-1)).toBe("ROLLBACK");
+    expect(issued().slice(-3)).toEqual([
+      "ROLLBACK",
+      "SET SESSION TRANSACTION READ WRITE",
+      "SET SESSION max_execution_time = 0",
+    ]);
     expect(mockConn.release).toHaveBeenCalled();
     expect(mockConn.destroy).not.toHaveBeenCalled();
+  });
+
+  it("execute resets max_statement_time on MariaDB before releasing", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SET SESSION max_execution_time")) {
+        throw sqlError("Unknown system variable 'max_execution_time'", 1193);
+      }
+      return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
+    });
+    await adapter.execute("SELECT 1 AS n");
+    expect(issued().slice(-2)).toEqual([
+      "SET SESSION TRANSACTION READ WRITE",
+      "SET SESSION max_statement_time = 0",
+    ]);
+    expect(mockConn.release).toHaveBeenCalled();
+  });
+
+  it("execute destroys the connection when the session reset fails", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      // A read-only execute only issues READ WRITE as part of the reset.
+      if (sql === "SET SESSION TRANSACTION READ WRITE") throw new Error("connection lost");
+      return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
+    });
+    const result = await adapter.execute("SELECT 1 AS n");
+    expect(result.rowCount).toBe(1);
+    expect(mockConn.destroy).toHaveBeenCalled();
+    expect(mockConn.release).not.toHaveBeenCalled();
+  });
+
+  it("execute destroys the connection when the timeout reset fails", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (sql === "SET SESSION max_execution_time = 0") throw new Error("connection lost");
+      return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
+    });
+    await adapter.execute("SELECT 1 AS n");
+    expect(mockConn.destroy).toHaveBeenCalled();
+    expect(mockConn.release).not.toHaveBeenCalled();
   });
 
   it("execute commits when readOnly is false", async () => {
@@ -150,6 +193,8 @@ describe("MySQLAdapter", () => {
       "START TRANSACTION",
       "SELECT 1",
       "COMMIT",
+      "SET SESSION TRANSACTION READ WRITE",
+      "SET SESSION max_execution_time = 0",
     ]);
   });
 
