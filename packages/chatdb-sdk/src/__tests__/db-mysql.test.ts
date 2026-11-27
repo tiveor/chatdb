@@ -1,9 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import { DatabaseError } from "../utils/errors.js";
 
+const mockConn = {
+  query: vi.fn(),
+  release: vi.fn(),
+};
 const mockPool = {
   query: vi.fn(),
   end: vi.fn(),
+  getConnection: vi.fn().mockResolvedValue(mockConn),
 };
 
 vi.mock("mysql2/promise", () => ({
@@ -19,6 +24,8 @@ describe("MySQLAdapter", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockConn.query.mockReset();
+    mockPool.getConnection.mockResolvedValue(mockConn);
     adapter = new MySQLAdapter("mysql://root:pass@localhost:3306/mydb", 5, 10_000);
   });
 
@@ -42,39 +49,59 @@ describe("MySQLAdapter", () => {
 
   // === execute ===
 
-  it("execute runs USE and query", async () => {
-    mockPool.query
-      .mockResolvedValueOnce(undefined) // USE
-      .mockResolvedValueOnce([
-        [{ id: 1, name: "Alice" }],
-        [{ name: "id" }, { name: "name" }],
-      ]);
+  const CONTROL = /^(USE|SET SESSION|START TRANSACTION|ROLLBACK|COMMIT)/;
+  function respondWith(rows: unknown[], fields: unknown[]) {
+    mockConn.query.mockImplementation(async (sql: string) => (CONTROL.test(sql) ? [[], []] : [rows, fields]));
+  }
+  const issued = () => mockConn.query.mock.calls.map((c) => c[0]);
+
+  it("execute runs USE, timeout and the query inside a read-only transaction", async () => {
+    respondWith([{ id: 1, name: "Alice" }], [{ name: "id" }, { name: "name" }]);
 
     const result = await adapter.execute("SELECT * FROM users", "mydb");
-    expect(mockPool.query).toHaveBeenCalledWith("USE `mydb`");
+    expect(issued()).toEqual([
+      "USE `mydb`",
+      "SET SESSION max_execution_time = 10000",
+      "START TRANSACTION READ ONLY",
+      "SELECT * FROM users",
+      "ROLLBACK",
+    ]);
     expect(result.columns).toEqual(["id", "name"]);
     expect(result.rows).toEqual([{ id: 1, name: "Alice" }]);
     expect(result.rowCount).toBe(1);
-  });
-
-  it("execute wraps errors in DatabaseError", async () => {
-    mockPool.query
-      .mockRejectedValueOnce(new Error("access denied"))
-      .mockRejectedValueOnce(new Error("access denied"));
-
-    await expect(adapter.execute("SELECT 1", "mydb")).rejects.toThrow(DatabaseError);
-    await expect(adapter.execute("SELECT 1", "mydb")).rejects.toThrow("access denied");
+    expect(mockConn.release).toHaveBeenCalled();
   });
 
   it("execute without schema skips USE", async () => {
-    mockPool.query.mockResolvedValueOnce([
-      [{ n: 1 }],
-      [{ name: "n" }],
-    ]);
-
+    respondWith([{ n: 1 }], [{ name: "n" }]);
     await adapter.execute("SELECT 1 AS n");
-    // Only one call (the SELECT), no USE
-    expect(mockPool.query).toHaveBeenCalledTimes(1);
+    expect(issued()).not.toContain("USE `mydb`");
+    expect(issued()[0]).toBe("SET SESSION max_execution_time = 10000");
+  });
+
+  it("execute keeps going when max_execution_time is unsupported (MariaDB)", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (sql.startsWith("SET SESSION")) throw new Error("Unknown system variable 'max_execution_time'");
+      return CONTROL.test(sql) ? [[], []] : [[{ n: 1 }], [{ name: "n" }]];
+    });
+    const result = await adapter.execute("SELECT 1 AS n");
+    expect(result.rowCount).toBe(1);
+  });
+
+  it("execute rolls back, releases and wraps errors", async () => {
+    mockConn.query.mockImplementation(async (sql: string) => {
+      if (CONTROL.test(sql)) return [[], []];
+      throw new Error("Cannot execute statement in a READ ONLY transaction.");
+    });
+    await expect(adapter.execute("INSERT INTO t VALUES (1)", "mydb")).rejects.toThrow(DatabaseError);
+    expect(issued().at(-1)).toBe("ROLLBACK");
+    expect(mockConn.release).toHaveBeenCalled();
+  });
+
+  it("execute commits when readOnly is false", async () => {
+    respondWith([], []);
+    await adapter.execute("SELECT 1", undefined, { readOnly: false, timeoutMs: 500 });
+    expect(issued()).toEqual(["SET SESSION max_execution_time = 500", "START TRANSACTION", "SELECT 1", "COMMIT"]);
   });
 
   // === rawQuery ===
@@ -131,7 +158,7 @@ describe("MySQLAdapter", () => {
 
   it("close ends the pool", async () => {
     // Trigger pool creation
-    mockPool.query.mockResolvedValue([[], []]);
+    respondWith([], []);
     await adapter.execute("SELECT 1");
 
     await adapter.close();

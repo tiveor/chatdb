@@ -1,7 +1,7 @@
 import type { DatabaseDialect } from "../types.js";
 import { DatabaseError } from "../utils/errors.js";
 import { BaseDatabaseAdapter } from "./base.js";
-import type { QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
+import type { ExecuteOptions, QueryResultRaw, TableColumnInfo, TableDescription } from "./types.js";
 
 export class MySQLAdapter extends BaseDatabaseAdapter {
   readonly dialect: DatabaseDialect = "mysql";
@@ -40,21 +40,34 @@ export class MySQLAdapter extends BaseDatabaseAdapter {
     return this.pool;
   }
 
-  async execute(sql: string, schema?: string): Promise<QueryResultRaw> {
+  async execute(sql: string, schema?: string, options: ExecuteOptions = {}): Promise<QueryResultRaw> {
+    const { readOnly = true, timeoutMs = this.timeout } = options;
     const pool = await this.getPool();
+    // One connection for the whole sequence: USE and the transaction must share a session.
+    const conn = await pool.getConnection();
     try {
       if (schema) {
         const safeName = schema.replace(/[^a-zA-Z0-9_\-]/g, "");
-        await pool.query(`USE \`${safeName}\``);
+        await conn.query(`USE \`${safeName}\``);
       }
-      const [rows, fields] = await pool.query(sql);
+      try {
+        await conn.query(`SET SESSION max_execution_time = ${Math.max(1, Math.floor(timeoutMs))}`);
+      } catch {
+        // MariaDB does not have max_execution_time; the pool connectTimeout still applies.
+      }
+      await conn.query(readOnly ? "START TRANSACTION READ ONLY" : "START TRANSACTION");
+      const [rows, fields] = await conn.query(sql);
+      await conn.query(readOnly ? "ROLLBACK" : "COMMIT");
       return {
         columns: fields?.map((f: any) => f.name) ?? [],
         rows: Array.isArray(rows) ? rows : [],
         rowCount: Array.isArray(rows) ? rows.length : 0,
       };
     } catch (err: any) {
+      await conn.query("ROLLBACK").catch(() => {});
       throw new DatabaseError(err.message, this.dialect);
+    } finally {
+      conn.release();
     }
   }
 
