@@ -319,7 +319,9 @@ describe("validateSQL hardening", () => {
   });
 
   it("allows blocked words inside dollar-quoted strings", () => {
-    expect(validateSQL("SELECT $$DELETE everything$$ AS note")).toEqual({ valid: true });
+    // Postgres only: with no dialect, MySQL and SQLite lexings do not treat $$ as a quote and
+    // see DELETE, which is the same reading that catches "SELECT 1 AS $$, SLEEP(5) AS $$".
+    expect(validateSQL("SELECT $$DELETE everything$$ AS note", { dialect: "postgresql" })).toEqual({ valid: true });
   });
 });
 
@@ -353,5 +355,182 @@ describe("ensureLimit hardening", () => {
   it("applies the trailing LIMIT to a whole UNION", () => {
     expect(ensureLimit("SELECT a FROM x UNION SELECT a FROM y ORDER BY a", 10))
       .toBe("SELECT a FROM x UNION SELECT a FROM y ORDER BY a LIMIT 10");
+  });
+});
+
+// Regressions for bypasses reproduced against real Postgres 17 and MariaDB 12 servers.
+describe("lexer bypass regressions", () => {
+  const rejects = (sql: string, dialect?: "postgresql" | "mysql" | "sqlite") =>
+    expect(validateSQL(sql, { dialect }).valid).toBe(false);
+
+  describe("1. postgres escape strings", () => {
+    it.each([
+      String.raw`SELECT E'\''; COMMIT; DROP TABLE victim; -- '`,
+      String.raw`SELECT E'\'' AS a, pg_sleep(2) -- '`,
+    ])("rejects %s", (sql) => {
+      rejects(sql);
+      rejects(sql, "postgresql");
+    });
+
+    it("ensureLimit appends LIMIT outside the comment after an escape string", () => {
+      expect(ensureLimit("SELECT * FROM victim WHERE name <> E'O\\'Brien' -- note", 10, "postgresql"))
+        .toBe("SELECT * FROM victim WHERE name <> E'O\\'Brien' LIMIT 10");
+    });
+
+    it("does not treat an identifier ending in E as an escape prefix", () => {
+      expect(maskSql(String.raw`SELECT typE'a\' , pg_sleep(1) -- '`, "postgresql")).toContain("pg_sleep(1)");
+    });
+  });
+
+  describe("2. nested block comments", () => {
+    it("rejects a statement hidden after a nested comment", () => {
+      rejects("SELECT 1 /* /* */ '*/ ; COMMIT; DROP TABLE victim; -- '");
+      rejects("SELECT 1 /* /* */ '*/ ; COMMIT; DROP TABLE victim; -- '", "postgresql");
+    });
+
+    it("stripComments removes a nested comment entirely", () => {
+      expect(stripComments("SELECT /* a /* b */ c */ 1", "postgresql")).not.toContain("c */");
+    });
+  });
+
+  describe("3. mysql line comments", () => {
+    it.each([
+      "SELECT 1 # '\n, SLEEP(2) -- '",
+      "SELECT 2--1, SLEEP(2)",
+      "SELECT 2--1 INTO OUTFILE '/tmp/x'",
+    ])("rejects %j with mysql", (sql) => rejects(sql, "mysql"));
+
+    it("ensureLimit strips a # comment", () => {
+      expect(ensureLimit("SELECT * FROM t # note", 10, "mysql")).toBe("SELECT * FROM t LIMIT 10");
+    });
+
+    it("ends postgres line comments at a carriage return", () => {
+      rejects("SELECT 1 -- x\r, pg_sleep(2)", "postgresql");
+    });
+  });
+
+  describe("4. mysql executable comments", () => {
+    it.each([
+      "SELECT 1 /*! , '*/' , SLEEP(2) */",
+      "SELECT 1 /*M! , sleep(1) */",
+      "SELECT 1 /*!80000 , sleep(1) */",
+    ])("rejects %s with mysql", (sql) => rejects(sql, "mysql"));
+
+    it("lexes the body as code, respecting strings", () => {
+      expect(maskSql("SELECT 1 /*! , '*/' , SLEEP(2) */", "mysql")).toContain("SLEEP(2)");
+    });
+
+    it("rejects a versioned comment whose end is hidden by a string (skipped by newer-version checks)", () => {
+      rejects("SELECT 1 /*!99999 '*/ , SLEEP(2) -- ' */", "mysql");
+    });
+
+    it("allows a harmless executable comment", () => {
+      expect(validateSQL("SELECT /*!40001 SQL_NO_CACHE */ * FROM t", { dialect: "mysql" })).toEqual({ valid: true });
+    });
+  });
+
+  describe("5. optimizer hints", () => {
+    it.each([
+      "SELECT /*+ MAX_EXECUTION_TIME(86400000) */ * FROM t",
+      "SELECT /*+ SET_VAR(sort_buffer_size = 16M) */ * FROM t",
+    ])("rejects %s", (sql) => {
+      rejects(sql);
+      rejects(sql, "mysql");
+    });
+
+    it("allows an index hint", () => {
+      expect(validateSQL("SELECT /*+ INDEX(t idx) */ * FROM t")).toEqual({ valid: true });
+      expect(validateSQL("SELECT /*+ INDEX(t idx) */ * FROM t", { dialect: "mysql" })).toEqual({ valid: true });
+    });
+
+    it("rejects a hint whose end is hidden by a quote", () => {
+      rejects("SELECT /*+ ' */ 1, SLEEP(2) -- ' */ 1", "mysql");
+    });
+  });
+
+  describe("6. functions that run a SQL string or have side effects", () => {
+    it.each([
+      ["SELECT query_to_xml('SELECT pg_sleep(2)', true, false, '')", "query_to_xml"],
+      ["SELECT * FROM ts_stat('SELECT 1')", "ts_stat"],
+      ["SELECT cursor_to_xml('c', 1, false, false, '')", "cursor_to_xml"],
+      ["SELECT query_to_xml_and_xmlschema('SELECT 1', true, false, '')", "query_to_xml_and_xmlschema"],
+      ["SELECT pg_switch_wal()", "pg_switch_wal"],
+      ["SELECT pg_stat_reset_shared('wal')", "pg_stat_reset_shared"],
+      ["SELECT pg_create_restore_point('x')", "pg_create_restore_point"],
+      ["SELECT pg_logical_emit_message(true, 'x', 'y')", "pg_logical_emit_message"],
+      ["SELECT pg_create_logical_replication_slot('s', 'pgoutput')", "pg_create_logical_replication_slot"],
+      ["SELECT pg_drop_replication_slot('s')", "pg_drop_replication_slot"],
+      ["SELECT pg_replication_origin_create('o')", "pg_replication_origin_create"],
+      ["SELECT SOURCE_POS_WAIT('f', 4)", "SOURCE_POS_WAIT"],
+      ["SELECT MASTER_POS_WAIT('f', 4)", "MASTER_POS_WAIT"],
+    ])("rejects %s", (sql, fn) => {
+      const result = validateSQL(sql);
+      expect(result.valid).toBe(false);
+      expect(result.error).toContain(fn);
+    });
+  });
+
+  describe("7. unknown dialect and mysql backslash modes", () => {
+    it("rejects a mysql function hidden in pg dollar quotes when no dialect is given", () => {
+      rejects("SELECT 1 AS $$, SLEEP(5) AS $$");
+    });
+
+    it("rejects with mysql when NO_BACKSLASH_ESCAPES would expose the function", () => {
+      rejects("SELECT 'a\\' , SLEEP(2) -- '", "mysql");
+    });
+
+    it("rejects a pg function hidden behind an identifier ending in $", () => {
+      rejects("SELECT 1 AS a1$$, pg_sleep(2) AS x, $$ $$", "postgresql");
+    });
+  });
+
+  describe("8. sqlite bracket identifiers and variables", () => {
+    it("rejects a function hidden by a quote inside a bracket identifier", () => {
+      rejects("SELECT 1 AS [x'], 'b' AS y, load_extension('x') AS hidden -- ']", "sqlite");
+      rejects("SELECT 1 AS [x'], 'b' AS y, load_extension('x') AS hidden -- ']");
+    });
+
+    it("keeps bracket identifier contents visible", () => {
+      expect(maskSql("SELECT [load_extension]('x')", "sqlite")).toContain("load_extension");
+    });
+
+    it("rejects a function hidden by a quote inside a TCL-style variable", () => {
+      rejects("SELECT $a(') , load_extension('x') -- '", "sqlite");
+    });
+  });
+
+  describe("9. false positives", () => {
+    it("allows leading parentheses", () => {
+      expect(validateSQL("(SELECT a FROM x) UNION (SELECT a FROM y)")).toEqual({ valid: true });
+    });
+
+    it("treats double quotes as strings in mysql", () => {
+      expect(validateSQL('SELECT * FROM logs WHERE action = "delete"', { dialect: "mysql" })).toEqual({ valid: true });
+    });
+
+    it("still sees a double-quoted name used as a function call in mysql", () => {
+      rejects('SELECT "SLEEP"(2)', "mysql");
+    });
+  });
+
+  describe("10. ensureLimit", () => {
+    it("keeps a trailing FETCH FIRST n ROWS ONLY within maxRows", () => {
+      expect(ensureLimit("SELECT * FROM t FETCH FIRST 5 ROWS ONLY", 10)).toBe("SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
+      expect(ensureLimit("SELECT * FROM t OFFSET 2 ROWS FETCH NEXT ROW ONLY", 10))
+        .toBe("SELECT * FROM t OFFSET 2 ROWS FETCH NEXT ROW ONLY");
+    });
+
+    it("lowers a FETCH larger than maxRows", () => {
+      expect(ensureLimit("SELECT * FROM t FETCH NEXT 5000 ROWS ONLY", 10)).toBe("SELECT * FROM t FETCH NEXT 10 ROWS ONLY");
+    });
+
+    it("replaces LIMIT ALL with LIMIT maxRows", () => {
+      expect(ensureLimit("SELECT * FROM t LIMIT ALL", 10)).toBe("SELECT * FROM t LIMIT 10");
+      expect(ensureLimit("SELECT * FROM t LIMIT ALL OFFSET 5", 10)).toBe("SELECT * FROM t LIMIT 10 OFFSET 5");
+    });
+  });
+
+  it("rejects NUL characters", () => {
+    rejects("SELECT 1 # \0, SLEEP(2)", "mysql");
   });
 });
