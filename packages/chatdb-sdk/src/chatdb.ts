@@ -3,7 +3,7 @@ import type { LLMProvider, LLMMessage } from "./llm/types.js";
 import type { DatabaseAdapter } from "./db/types.js";
 import { resolveLLMProvider } from "./llm/registry.js";
 import { resolveDatabaseAdapter } from "./db/registry.js";
-import { validateSQL, ensureLimit } from "./guard/sql-guard.js";
+import { prepareReadOnlySql } from "./guard/sql-guard.js";
 import { buildSystemPrompt } from "./prompt/system.js";
 import { estimateTokens, truncateSchema } from "./utils/tokens.js";
 import { ChatDBError, ValidationError, ContextOverflowError } from "./utils/errors.js";
@@ -116,17 +116,22 @@ export class ChatDB {
     );
     parsed.sql = parsed.sql.replace(schemaPrefix, "");
 
-    // 7. Validate SQL
-    const validation = validateSQL(parsed.sql, { allowWrites: this.config.allowWrites });
-    if (!validation.valid) {
-      throw new ValidationError(validation.error!, parsed.sql);
+    // 7-8. Validate SQL, ensure LIMIT, and validate the rewritten SQL that is sent
+    const prepared = prepareReadOnlySql(parsed.sql, {
+      maxRows: this.config.maxRows,
+      dialect: this.db.dialect,
+      allowWrites: this.config.allowWrites,
+    });
+    if (!prepared.ok) {
+      throw new ValidationError(prepared.error, parsed.sql);
     }
+    const safeSql = prepared.sql;
 
-    // 8. Ensure LIMIT
-    const safeSql = ensureLimit(parsed.sql, this.config.maxRows);
-
-    // 9. Execute query
-    const queryResult = await this.db.execute(safeSql, schema);
+    // 9. Execute query (read-only transaction unless writes are explicitly allowed)
+    const queryResult = await this.db.execute(safeSql, schema, {
+      readOnly: !this.config.allowWrites,
+      timeoutMs: this.config.queryTimeout,
+    });
 
     const chartType = (parsed.chartType as ChatDBResult["chartType"]) ?? "table";
 

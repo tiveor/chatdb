@@ -1,5 +1,6 @@
 import type { DatabaseConfig, DatabaseDialect } from "../types.js";
 import { ChatDBError } from "../utils/errors.js";
+import { redactUrl } from "../utils/redact.js";
 import type { DatabaseAdapter } from "./types.js";
 
 function detectDialect(url: string): DatabaseDialect {
@@ -16,7 +17,7 @@ function detectDialect(url: string): DatabaseDialect {
     return "sqlite";
   }
   throw new ChatDBError(
-    `Cannot detect database dialect from: ${url}. Use { url, dialect } config object.`,
+    `Cannot detect database dialect from: ${redactUrl(url)}. Use { url, dialect } config object.`,
   );
 }
 
@@ -40,7 +41,7 @@ export async function resolveDatabaseAdapter(
     case "sqlite": {
       const { SQLiteAdapter } = await import("./sqlite.js");
       const path = url.startsWith("sqlite://") ? url.slice(9) : url;
-      return new SQLiteAdapter(path);
+      return new SQLiteAdapter(path, undefined, timeout);
     }
     default:
       throw new ChatDBError(`Unsupported database dialect: ${dialect}`);

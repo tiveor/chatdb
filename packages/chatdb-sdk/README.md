@@ -1,6 +1,113 @@
 # chatdb
 
-Chat with your database using natural language. Connect any LLM to PostgreSQL, MySQL, or SQLite and get structured query results from plain English questions.
+**Let Claude, Cursor or any AI agent explore your SQL database, safely.** A read-only MCP server, CLI and TypeScript SDK for PostgreSQL, MySQL and SQLite.
+
+## Try it in 10 seconds
+
+No database or API key needed. This runs against a built-in demo coffee store:
+
+```bash
+claude mcp add chatdb -- npx -y @tiveor/chatdb mcp --demo
+```
+
+Then ask Claude: *"Why did revenue drop in March 2026?"*
+
+The demo is Brewline Coffee Co., a synthetic store with categories, products, customers, orders, order items, reviews, refunds and web events. It has a few stories hidden in the data. Other questions to try: *"What happened after the Cold Brew Kit launch?"* or *"Which acquisition channel retains customers worst?"*
+
+## Connect your database
+
+Pass any connection string. **Use a read-only database user** (see [Security](#security-model)).
+
+```bash
+claude mcp add chatdb -e DATABASE_URL="postgresql://readonly:pass@host:5432/app" -- npx -y @tiveor/chatdb mcp
+```
+
+<details>
+<summary><b>Claude Desktop</b>: <code>claude_desktop_config.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "chatdb": {
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "postgresql://readonly:pass@host:5432/app"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>Cursor</b>: <code>.cursor/mcp.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "chatdb": {
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "./data/app.sqlite"]
+    }
+  }
+}
+```
+</details>
+
+<details>
+<summary><b>VS Code</b>: <code>.vscode/mcp.json</code></summary>
+
+```json
+{
+  "servers": {
+    "chatdb": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@tiveor/chatdb", "mcp", "--db", "mysql://readonly:pass@localhost:3306/shop"]
+    }
+  }
+}
+```
+</details>
+
+Options: `-d, --db <url>` (also `--database <url>`), `--demo`, `-s, --schema <name>`, `--max-rows <n>` (default 500), `--timeout <ms>` (default 10000). Without `--db`, `CHATDB_DATABASE_URL` or `DATABASE_URL` is used. Run `npx -y @tiveor/chatdb mcp --help` for the full list.
+
+Connection strings: `postgresql://` or `postgres://`, `mysql://` (MySQL and MariaDB), or a SQLite file path (`./app.sqlite`, `.db`, `.sqlite3`, `sqlite://`).
+
+### What the agent gets
+
+| Tool | What it does |
+|---|---|
+| `list_schemas` | Schemas (Postgres), databases (MySQL) or `main` (SQLite) |
+| `list_tables` | Tables with approximate row counts |
+| `describe_table` | Columns, types, primary and foreign keys, 3 sample rows |
+| `run_sql` | One read-only `SELECT`/`WITH`, returned as a compact table |
+
+There is also a `chatdb://schema/{schema}` resource and an `explore-database` prompt that maps the database and suggests the questions worth asking.
+
+No LLM key is needed: your agent writes the SQL, and ChatDB makes sure it can only read.
+
+## Security model
+
+ChatDB assumes the SQL it receives might be hostile and applies two independent layers.
+
+**1. The guard.** Before anything reaches the database, the statement is lexed and rejected unless it is a single `SELECT` or `WITH`.
+
+- Comments (including nested PostgreSQL comments and MySQL `#` and `/*! */` comments), strings (including PostgreSQL `E''` strings and dollar quotes) and identifiers are lexed under every relevant dialect reading. If any reading looks unsafe, the query is rejected.
+- Locking clauses (`FOR UPDATE`), `SELECT ... INTO` and side-effect functions (`pg_terminate_backend`, `pg_sleep`, `lo_import`, `dblink`, `SLEEP`, `LOAD_FILE`, and others) are blocked.
+- The SQL is checked again after the row `LIMIT` is applied.
+
+**2. The database itself.** Each adapter enforces read-only execution on its own, whatever the guard let through.
+
+- **PostgreSQL** uses the extended query protocol, so a string containing several statements is refused. Queries run inside `BEGIN READ ONLY` with `statement_timeout` and are always rolled back.
+- **MySQL and MariaDB** use `SET SESSION TRANSACTION READ ONLY` plus a read-only transaction, which also blocks DDL. The timeout is `max_execution_time`, or `max_statement_time` on MariaDB.
+- **SQLite** files are opened read-only. Statements that return no rows (`VACUUM INTO`, `ATTACH`, `PRAGMA` assignments) are refused.
+
+Results are capped by rows and bytes, so one wide table can't flood the model's context.
+
+**Known limits:** a read-only transaction can't stop every server-side function, and SQLite has no statement timeout. ChatDB is not an access-control layer. **Connect with a least-privilege, read-only database role**; ChatDB is the second line of defense, not the first. Found a bypass? See [SECURITY.md](https://github.com/tiveor/chatdb/blob/main/SECURITY.md).
+
+## SDK: chat with your database
+
+The SDK turns plain English questions into SQL with the LLM of your choice (OpenAI, Anthropic or any OpenAI-compatible server) and returns structured results.
 
 ```typescript
 import { ChatDB } from '@tiveor/chatdb'
@@ -22,18 +129,7 @@ console.log(result.rows)       // [{ count: 142 }]
 npm install @tiveor/chatdb
 ```
 
-Install the driver for your database:
-
-```bash
-# PostgreSQL
-npm install pg
-
-# MySQL
-npm install mysql2
-
-# SQLite
-npm install better-sqlite3
-```
+Requires Node.js 22.16+. The PostgreSQL and MySQL drivers are included. SQLite uses Node's built-in `node:sqlite`, or `better-sqlite3` if you have it installed.
 
 ## Quick Start
 
@@ -125,6 +221,9 @@ db.clearHistory()  // reset conversation
 Chat with your database from the terminal:
 
 ```bash
+# Try it on the built-in demo store
+npx @tiveor/chatdb --demo -k sk-...
+
 # Interactive REPL
 npx @tiveor/chatdb -d postgresql://localhost/mydb -k sk-...
 
@@ -228,9 +327,9 @@ The dialect is detected from the connection string:
 
 | Prefix | Dialect |
 |---|---|
-| `postgresql://`, `postgres://`, `pg://` | PostgreSQL |
-| `mysql://`, `mariadb://` | MySQL |
-| `*.sqlite`, `*.db`, `./path`, `/path` | SQLite |
+| `postgresql://`, `postgres://` | PostgreSQL |
+| `mysql://` | MySQL (and MariaDB) |
+| `*.sqlite`, `*.sqlite3`, `*.db`, `sqlite://`, `./path`, `/path` | SQLite |
 
 ## LLM Auto-Detection
 
@@ -244,12 +343,14 @@ The provider is detected from the configuration:
 
 ## Safety
 
-By default, chatdb only allows `SELECT` queries. Any write operation (INSERT, UPDATE, DELETE, DROP, etc.) is blocked before reaching your database.
+By default, chatdb only runs a single `SELECT` or `WITH` statement. Anything else is rejected before it reaches your database, and queries execute inside database-enforced read-only transactions with a timeout. See the [Security model](#security-model) above for the details and known limits.
 
-- SQL validation rejects all non-SELECT statements
-- Multiple statements (`;`) are blocked
-- `LIMIT` is automatically enforced on all queries
-- Set `allowWrites: true` to enable write operations
+- `LIMIT` is applied automatically, and a limit above `maxRows` is lowered
+- Set `allowWrites: true` to disable the read-only enforcement and allow write operations
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/tiveor/chatdb/blob/main/CONTRIBUTING.md). Security issues: [SECURITY.md](https://github.com/tiveor/chatdb/blob/main/SECURITY.md).
 
 ## License
 

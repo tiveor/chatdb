@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+      - run: pnpm build
+      # The web app server imports the SDK through its built types, so check it after the build.
+      - name: Typecheck web app server
+        run: pnpm --filter server exec tsc --noEmit
+      - name: MCP smoke test (stdio, demo database)
+        working-directory: packages/chatdb-sdk
+        run: CHATDB_CACHE_DIR="$RUNNER_TEMP/chatdb-cache" pnpm smoke
+      # The real `npx -y @tiveor/chatdb mcp` path: the packed tarball installed the way npm
+      # installs it for users (no devDependencies, so no better-sqlite3 and node:sqlite is used).
+      - name: MCP smoke test (packed tarball via npm exec)
+        working-directory: packages/chatdb-sdk
+        run: |
+          mkdir -p "$RUNNER_TEMP/pack" "$RUNNER_TEMP/npx-prefix"
+          pnpm pack --pack-destination "$RUNNER_TEMP/pack"
+          TARBALL="$(ls "$RUNNER_TEMP"/pack/*.tgz)"
+          CHATDB_CACHE_DIR="$RUNNER_TEMP/chatdb-cache-packed" \
+            node scripts/smoke-mcp.mjs npm exec --yes --cache "$RUNNER_TEMP/npm-cache" \
+              --prefix "$RUNNER_TEMP/npx-prefix" --package "$TARBALL" -- chatdb mcp --demo
+
+  integration:
+    name: Integration (Postgres 16, MySQL 8.4)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: chatdb_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: chatdb_test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      CHATDB_TEST_PG_URL: postgresql://postgres:postgres@localhost:5432/chatdb_test
+      CHATDB_TEST_MYSQL_URL: mysql://root:root@127.0.0.1:3306/chatdb_test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @tiveor/chatdb exec vitest run src/__tests__/integration
